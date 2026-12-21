@@ -1,0 +1,67 @@
+import { Router } from 'express';
+import { asyncRoute } from '../lib/errors.js';
+import { requireAuth, requireCsrf } from '../middleware/auth.js';
+import {
+  getAgentStatus, getAgentConfig, agentConfigUpdate, runCycleManual, runCycle,
+  lastScannerSnapshot, analyseMarket,
+} from '../services/agent/agent.service.js';
+import { setMode } from '../services/execution/execution.service.js';
+import { closePosition, getRecentDecisions } from '../services/execution/execution.service.js';
+import { recentEvents } from '../services/audit.service.js';
+
+const router = Router();
+
+router.get('/status', requireAuth, asyncRoute(async (_req, res) => {
+  res.json(await getAgentStatus());
+}));
+
+router.get('/scanner', requireAuth, asyncRoute(async (_req, res) => {
+  let scanner = lastScannerSnapshot();
+  if (!scanner) {
+    const analysis = await analyseMarket();
+    scanner = analysis.scanner;
+  }
+  res.json(scanner);
+}));
+
+router.get('/config', requireAuth, asyncRoute(async (_req, res) => {
+  res.json(await getAgentConfig());
+}));
+
+router.put('/config', requireAuth, requireCsrf, asyncRoute(async (req, res) => {
+  res.json(await agentConfigUpdate(req.body, req.user?.username));
+}));
+
+router.post('/mode', requireAuth, requireCsrf, asyncRoute(async (req, res) => {
+  res.json(await setMode(req.body?.mode, req.body?.phrase, req.user?.username));
+}));
+
+router.post('/mode/pending/cancel', requireAuth, requireCsrf, asyncRoute(async (_req, res) => {
+  res.json({ ok: true, pending: false });
+}));
+
+router.post('/decide', requireAuth, requireCsrf, asyncRoute(async (_req, res) => {
+  res.json(await runCycleManual({ execute: false }));
+}));
+
+router.post('/cycle', requireAuth, requireCsrf, asyncRoute(async (_req, res) => {
+  res.json(await runCycle({ execute: true, source: 'manual' }));
+}));
+
+router.get('/decisions', requireAuth, asyncRoute(async (_req, res) => {
+  res.json({ decisions: await getRecentDecisions(100) });
+}));
+
+router.get('/activity', requireAuth, asyncRoute(async (_req, res) => {
+  res.json({ activity: await recentEvents(100) });
+}));
+
+router.post('/positions/:id/exit', requireAuth, requireCsrf, asyncRoute(async (req, res) => {
+  const position = await closePosition(Number(req.params.id), {
+    reason: 'MANUAL_EXIT',
+    mode: req.body?.mode || null,
+  });
+  res.json({ ok: true, position });
+}));
+
+export default router;

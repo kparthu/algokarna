@@ -1,0 +1,90 @@
+.contract-report .metric-row { margin-bottom: 12px; }
+
+.contract-report-notice {
+  margin-bottom: 12px;
+  padding: 9px 11px;
+  border-left: 2px solid var(--cyan);
+  background: var(--cyan-soft);
+  color: var(--steel);
+  font-size: 11px;
+}
+
+.contract-controls {
+  display: grid;
+  grid-template-columns: minmax(150px, 220px) minmax(180px, 280px) 1fr;
+  gap: 12px;
+  align-items: end;
+  margin-bottom: 14px;
+}
+
+.contract-controls label {
+  display: grid;
+  gap: 5px;
+  color: var(--muted);
+  font: 9px var(--mono);
+  letter-spacing: 0.1em;
+}
+
+.contract-controls select,
+.contract-controls input {
+  min-width: 0;
+  width: 100%;
+  min-height: 36px;
+  padding: 7px 9px;
+  border: 1px solid var(--line);
+  border-radius: 0;
+  background: var(--panel-deep);
+  color: var(--ink);
+  font: 11px var(--mono);
+}
+
+.contract-controls p {
+  color: var(--muted);
+  font-size: 11px;
+}
+
+.contract-table-scroll { overflow-x: auto; }
+.contract-table { min-width: 760px; }
+
+.contract-row {
+  display: grid;
+  grid-template-columns: minmax(220px, 1.65fr) minmax(60px, .4fr) minmax(190px, 1.2fr) minmax(120px, .8fr) minmax(120px, .8fr);
+  gap: 12px;
+  align-items: center;
+  min-height: 43px;
+  padding: 7px 10px;
+  border-bottom: 1px solid var(--line-soft);
+  font-variant-numeric: tabular-nums;
+}
+
+.contract-head {
+  min-height: 34px;
+  color: var(--muted);
+  font: 9px var(--mono);
+  letter-spacing: 0.1em;
+}
+
+.contract-symbol { font: 10px var(--mono); }
+.contract-type {
+  width: fit-content;
+  padding: 3px 6px;
+  border: 1px solid var(--line);
+  font: 9px var(--mono);
+}
+.contract-type.call { color: var(--cyan); }
+.contract-type.put { color: var(--orange-hi); }
+
+.contract-price { display: grid; gap: 2px; }
+.contract-price strong { font-size: 12px; }
+.contract-price small { color: var(--muted); font: 8px var(--mono); }
+.contract-no-price { color: var(--dim); }
+
+@media (max-width: 760px) {
+  .contract-controls { grid-template-columns: 1fr 1fr; }
+  .contract-controls p { grid-column: 1 / -1; }
+}
+
+@media (max-width: 480px) {
+  .contract-controls { grid-template-columns: 1fr; }
+  .contract-controls p { grid-column: auto; }
+}

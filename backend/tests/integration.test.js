@@ -1,0 +1,354 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+// This suite uses a dedicated test database only. It never touches the app database.
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const envText = readFileSync(path.resolve(__dirname, '..', '.env'), 'utf8');
+const rawUrl = (envText.match(/^KARNA_DATABASE_URL=(.*)$/m)?.[1] || '').trim().replace(/^["']|["']$/g, '');
+const testUrl = new URL(rawUrl);
+testUrl.pathname = '/karna_rebuild_test';
+process.env.KARNA_DATABASE_URL = testUrl.toString();
+
+const { pool, query, closePool } = await import('../src/db.js');
+const { login, dailyCode } = await import('../src/services/auth.service.js');
+const {
+  evaluateEntryGate, getRiskState, recordTradeClosed, buildPositionPlan, computeRiskLimits, computeDailyPnl,
+  setEmergencyLock, getEmergencyLock, updateRiskLimits, logRiskCalculation,
+} = await import('../src/services/risk.service.js');
+const { placePaperEntry, closePosition, getOpenPositions, setMode, applyTrailingStop } = await import('../src/services/execution/execution.service.js');
+const { runBacktest, runTrailingComparison } = await import('../src/services/backtest.service.js');
+const { reportSummary } = await import('../src/services/reports.service.js');
+const { readiness, trainOutcomeModel } = await import('../src/services/training.service.js');
+const { getPerformanceIntelligence } = await import('../src/services/performance.service.js');
+const { todayIst } = await import('../src/lib/time.js');
+const { makeCandles } = await import('./helpers.js');
+
+async function resetDb() {
+  await query(`TRUNCATE users, sessions, app_settings, broker_credentials, broker_sessions, instruments, expiries,
+    ticks, candles, option_chain_snapshots, indicator_snapshots, market_regimes, signals, trade_decisions, orders,
+    positions, trade_executions, trade_journal, risk_limits, risk_state, daily_performance, ai_analyses,
+    training_runs, model_versions, training_datasets, backtest_runs, backtest_trades, system_events, audit_logs,
+    stop_modifications, risk_calculations, config_versions, strategy_versions, performance_snapshots, paper_cash_ledger_entries
+    RESTART IDENTITY CASCADE`);
+  await query(`INSERT INTO users (username, display_name, role) VALUES ('operator','Operator','operator')`);
+  await query(`INSERT INTO risk_limits (profile) VALUES ('default')`);
+  await query(
+    `INSERT INTO app_settings (key, value) VALUES
+      ('trading_capital', to_jsonb(6500::numeric)),
+      ('mode', to_jsonb('paper'::text)),
+      ('max_trades_per_day', to_jsonb(1::int)),
+      ('agent_enabled', to_jsonb(true::boolean))`,
+  );
+  await query(
+    `INSERT INTO instruments (instrument_token, exchange, segment, symbol, name, instrument_type, strike, option_type, lot_size)
+     VALUES (99926000,'NSE','NSE-CM','NIFTY','NIFTY 50','INDEX',NULL,NULL,NULL),
+            (5001,'NSE','NSE-FO','NIFTY2612224000CE','NIFTY','OPTIDX',24000,'CE',65)`,
+  );
+}
+
+function buildDecisionRow() {
+  return { id: null };
+}
+
+test.before(async () => {
+  await resetDb();
+});
+
+test.after(async () => {
+  await closePool();
+});
+
+test('Daily access code rotates by IST date and wrong code is rejected', async () => {
+  const code = dailyCode(new Date('2026-12-16T06:00:00.000Z'));
+  assert.equal(code, '16122026');
+  console.log('DEBUG CODE', JSON.stringify(code), 'today', dailyCode(), 'match', code === dailyCode());
+  await assert.rejects(
+    () => login('00000000', { ip: '127.0.0.2', headers: {}, socket: {} }),
+    /Access code rejected/,
+  );
+  console.log('BEFORE LOGIN', JSON.stringify(code), dailyCode()); const result = await login(dailyCode(), { ip: '127.0.0.3', headers: {}, socket: {} });
+  assert.ok(result.token.length > 20);
+  assert.ok(result.csrf.length > 10);
+  const session = await query(`SELECT count(*)::int AS count FROM sessions WHERE revoked_at IS NULL`);
+  assert.equal(session.rows[0].count, 1);
+});
+
+test('Scenario 14 & 15: daily loss and consecutive-loss limits block new entries', async () => {
+  await resetDb();
+  const early = new Date('2026-12-16T03:30:00.000Z'); // 09:00 IST, before market and before 10:00
+  const earlyGate = await evaluateEntryGate({ mode: 'paper', now: early });
+  assert.equal(earlyGate.allowed, false);
+  assert.ok(earlyGate.reasons.some((r) => /closed|10:00/i.test(r)));
+
+  const validTime = new Date('2026-12-16T05:00:00.000Z'); // 10:30 IST
+  let gate = await evaluateEntryGate({ mode: 'paper', now: validTime });
+  assert.equal(gate.allowed, true);
+
+  await recordTradeClosed({ day: '2026-12-16', mode: 'paper', netPnl: -650 });
+  gate = await evaluateEntryGate({ mode: 'paper', now: validTime });
+  assert.equal(gate.allowed, false);
+  assert.ok(gate.reasons.some((r) => /Daily loss limit/i.test(r)));
+  const state = await getRiskState('2026-12-16', 'paper');
+  assert.equal(state.halted, true);
+
+  // Consecutive losses check separately.
+  await query(`UPDATE risk_state SET realised_pnl = 0, halted = false, halt_reason = NULL, consecutive_losses = 0, trades_opened = 0 WHERE day = '2026-12-16' AND mode = 'paper'`);
+  await recordTradeClosed({ day: '2026-12-16', mode: 'paper', netPnl: -10 });
+  await recordTradeClosed({ day: '2026-12-16', mode: 'paper', netPnl: -10 });
+  const afterTwo = await getRiskState('2026-12-16', 'paper');
+  assert.equal(afterTwo.consecutive_losses, 2);
+  assert.equal(afterTwo.halted, true);
+  assert.match(afterTwo.halt_reason, /Consecutive-loss limit/);
+});
+
+test('Scenario 16 & 17: paper entry persists, duplicate entry is blocked, close reconciles and journals', async () => {
+  await resetDb();
+  const now = new Date('2026-12-16T05:00:00.000Z');
+  const decisionRes = await query(
+    `INSERT INTO trade_decisions (ts, decision, option_type, instrument_token, symbol, expiry, strike, entry_price, confidence, status, mode, reasons)
+     VALUES ($1,'BUY_CE','CE',5001,'NIFTY2612224000CE','2026-12-22',24000,120,70,'proposed','paper','[]'::jsonb) RETURNING *`,
+    [now.toISOString()],
+  );
+  const decision = decisionRes.rows[0];
+  const contract = {
+    instrument_token: 5001, symbol: 'NIFTY2612224000CE', option_type: 'CE', expiry: '2026-12-22', strike: 24000, lot_size: 65,
+  };
+  const plan = buildPositionPlan({
+    limits: { capital: 6500, max_capital_per_trade: 6500, stop_loss_pct: 20, target_pct: 40, trailing_stop_pct: 15, trail_activation_pct: 20 },
+    entryPremium: 90, lotSize: 65, mode: 'paper',
+  });
+  const opened = await placePaperEntry({ decision, contract, entryPrice: 90, plan, reason: 'test entry', now });
+  assert.equal(opened.position.status, 'OPEN');
+  assert.equal(opened.order.status, 'COMPLETE');
+  assert.equal(opened.order.client_order_id.startsWith('paper-'), true);
+
+  // Restart simulation: read the open position from the persistent ledger.
+  const open = await getOpenPositions('paper');
+  assert.equal(open.length, 1);
+  assert.equal(open[0].symbol, 'NIFTY2612224000CE');
+
+  // Duplicate submission cannot create a second position.
+  await assert.rejects(
+    () => placePaperEntry({ decision, contract, entryPrice: 90, plan, reason: 'duplicate', now }),
+    /already open|duplicate/i,
+  );
+
+  const closed = await closePosition(opened.position.id, { exitPrice: 108, reason: 'TARGET', mode: 'paper' });
+  assert.equal(closed.status, 'CLOSED');
+  assert.equal(closed.gross_pnl, Math.round((108 - 90) * 65 * 100) / 100);
+  assert.ok(closed.charges_total > 0);
+  assert.ok(closed.net_pnl < closed.gross_pnl);
+  assert.equal((await getOpenPositions('paper')).length, 0);
+
+  const journal = await query(`SELECT count(*)::int AS count FROM trade_journal WHERE mode = 'paper'`);
+  assert.equal(journal.rows[0].count, 1);
+  const summary = await reportSummary('daily', 'paper');
+  assert.equal(summary.totals.trades, 1);
+  assert.equal(summary.totals.wins, 1);
+});
+
+test('Scenario 11: expiry change selects the stored expiry contracts without mixing dates', async () => {
+  await resetDb();
+  await query(
+    `INSERT INTO expiries (underlying, expiry, is_current) VALUES ('NIFTY','2026-12-22',true),('NIFTY','2026-12-29',false)`,
+  );
+  const rows = await query(
+    `SELECT expiry::date::text AS expiry FROM expiries WHERE underlying = 'NIFTY' AND is_current = true`,
+  );
+  assert.equal(rows.rows.length, 1);
+  assert.equal(rows.rows[0].expiry, '2026-12-22');
+});
+
+test('Backtest is reproducible and uses stored candles only', async () => {
+  await resetDb();
+  const candles = makeCandles({ count: 90, start: 20000, step: 8, direction: 'up', startTime: Date.UTC(2026, 11, 16, 3, 45) });
+  for (const candle of candles) {
+    await query(
+      `INSERT INTO candles (instrument_token, interval, ts, open, high, low, close, volume, source, is_complete)
+       VALUES (99926000,'FIVE_MINUTE',$1,$2,$3,$4,$5,$6,'angel_one',true)`,
+      [candle.ts, candle.open, candle.high, candle.low, candle.close, candle.volume],
+    );
+  }
+  const body = { strategy_id: 1, timeframe: '5m', start: '2026-12-16', end: '2026-12-16', capital: 6500, stop_loss_pct: 20, target_pct: 40 };
+  const first = await runBacktest(body);
+  const second = await runBacktest(body);
+  assert.deepEqual(first.metrics, second.metrics);
+  assert.equal(first.candles, 90);
+  assert.ok('max_drawdown' in first.metrics && 'profit_factor' in first.metrics && 'expectancy' in first.metrics);
+  assert.ok(first.note.includes('proxy'));
+  const stored = await query(`SELECT count(*)::int AS count FROM backtest_runs`);
+  assert.equal(stored.rows[0].count, 2);
+});
+
+test('Training requires enough verified samples before a run is allowed', async () => {
+  await resetDb();
+  const status = await readiness();
+  assert.equal(status.ready, false);
+  assert.equal(status.samples, 0);
+  assert.ok(status.feature_names.length > 0);
+  await assert.rejects(() => trainOutcomeModel('tester'), /labeled|samples/i);
+});
+
+test('Live mode cannot be enabled from the API when configuration disables it', async () => {
+  await assert.rejects(() => setMode('live', 'LIVE TRADE'), /disabled/);
+  const paper = await setMode('paper');
+  assert.equal(paper.mode, 'paper');
+});
+
+async function insertDecision(now, symbol = 'NIFTY2612224000CE') {
+  const res = await query(
+    `INSERT INTO trade_decisions (ts, decision, option_type, instrument_token, symbol, expiry, strike, entry_price, confidence, status, mode, reasons)
+     VALUES ($1,'BUY_CE','CE',5001,$2,'2026-12-22',24000,20,70,'proposed','paper','[]'::jsonb) RETURNING *`,
+    [now.toISOString(), symbol],
+  );
+  return res.rows[0];
+}
+
+const TEST_CONTRACT = {
+  instrument_token: 5001, symbol: 'NIFTY2612224000CE', option_type: 'CE', expiry: '2026-12-22', strike: 24000, lot_size: 65,
+};
+
+test('Risk engine: per-trade risk budget, emergency lock persistence and hard ceilings', async () => {
+  await resetDb();
+  const limits = await computeRiskLimits();
+  assert.equal(limits.max_trades_per_day, 1);
+  assert.equal(limits.risk_budget, 390);
+  assert.equal(limits.trailing_mode, 'fixed_pct');
+  assert.equal(limits.allow_reentry_after_stop, false);
+
+  const rejected = buildPositionPlan({ limits, entryPremium: 90, lotSize: 65, mode: 'paper' });
+  assert.equal(rejected.ok, false);
+  assert.match(rejected.reason, /risk budget/);
+
+  const now = new Date('2026-12-16T05:00:00.000Z'); // 10:30 IST
+  const allowed = await evaluateEntryGate({ mode: 'paper', now });
+  assert.equal(allowed.allowed, true);
+  assert.ok(Array.isArray(allowed.checks) && allowed.checks.some((c) => c.key === 'daily_loss_limit'));
+
+  await setEmergencyLock(true, 'test emergency');
+  const locked = await evaluateEntryGate({ mode: 'paper', now });
+  assert.equal(locked.allowed, false);
+  assert.ok(locked.reasons.some((r) => /Emergency risk lock/i.test(r)));
+  assert.equal((await getEmergencyLock()).active, true);
+  await setEmergencyLock(false, null);
+  assert.equal((await getEmergencyLock()).active, false);
+
+  await assert.rejects(() => updateRiskLimits({ max_trades_per_day: 9 }), /hard limit/);
+  await assert.rejects(() => updateRiskLimits({ max_daily_loss_pct: 25 }), /hard risk limit/);
+  await assert.rejects(() => updateRiskLimits({ risk_per_trade_pct: 12 }), /hard risk limit/);
+  await assert.rejects(() => updateRiskLimits({ allow_reentry_after_stop: true }), /cannot be enabled/);
+
+  await logRiskCalculation({ mode: 'paper', decisionId: null, allowed: false, reasons: ['test'], inputs: {}, result: {} });
+  const logged = await query(`SELECT count(*)::int AS count FROM risk_calculations`);
+  assert.equal(logged.rows[0].count, 1);
+});
+
+test('Risk engine: daily loss uses realised + unrealised P&L + charges', async () => {
+  await resetDb();
+  const now = new Date('2026-12-16T05:00:00.000Z');
+  const limits = await computeRiskLimits();
+  const plan = buildPositionPlan({ limits, entryPremium: 20, lotSize: 65, mode: 'paper' });
+  assert.equal(plan.ok, true);
+  const decision = await insertDecision(now);
+  const opened = await placePaperEntry({ decision, contract: TEST_CONTRACT, entryPrice: 20, plan, reason: 'test entry', now });
+
+  await query(`UPDATE positions SET current_price = 1 WHERE id = $1`, [opened.position.id]);
+  const daily = await computeDailyPnl({ day: '2026-12-16', mode: 'paper' });
+  assert.equal(daily.realised_pnl, 0);
+  assert.ok(daily.open_charges > 0);
+  assert.ok(daily.unrealised_net < (1 - 20) * 65, 'unrealised P&L must have charges deducted');
+  assert.ok(daily.day_pnl <= -1235);
+  assert.equal(daily.loss_breached, true);
+
+  const gate = await evaluateEntryGate({ mode: 'paper', now });
+  assert.ok(gate.reasons.some((r) => /Daily loss limit/i.test(r)));
+});
+
+test('Risk engine: stop-exit re-entry block and stop-modification history', async () => {
+  await resetDb();
+  const now = new Date('2026-12-16T05:00:00.000Z');
+  const limits = await computeRiskLimits();
+  const plan = buildPositionPlan({ limits, entryPremium: 20, lotSize: 65, mode: 'paper' });
+  const decision = await insertDecision(now);
+  const opened = await placePaperEntry({ decision, contract: TEST_CONTRACT, entryPrice: 20, plan, reason: 'test entry', now });
+
+  let position = (await query(`SELECT * FROM positions WHERE id = $1`, [opened.position.id])).rows[0];
+  assert.equal(Number(position.initial_stop_loss), 16);
+  const first = await applyTrailingStop({ position, price: 30, limits, atrValue: null });
+  assert.equal(first.stop, 25.5);
+  position = (await query(`SELECT * FROM positions WHERE id = $1`, [opened.position.id])).rows[0];
+  assert.equal(Number(position.trailing_stop), 25.5);
+  // Repeated monitor tick with a lower price must not move the stop or add history.
+  const second = await applyTrailingStop({ position, price: 26, limits, atrValue: null });
+  assert.equal(second.stop, 25.5);
+  const history = await query(`SELECT * FROM stop_modifications WHERE position_id = $1`, [opened.position.id]);
+  assert.equal(history.rows.length, 1);
+  assert.equal(history.rows[0].old_stop, null);
+  assert.equal(Number(history.rows[0].new_stop), 25.5);
+  assert.ok(Number(history.rows[0].new_stop) >= Number(position.initial_stop_loss));
+
+  // Close with STOP_LOSS and confirm re-entry is blocked and persisted.
+  await query(`UPDATE positions SET status = 'CLOSED', exit_reason = 'STOP_LOSS' WHERE id = $1`, [opened.position.id]);
+  await import('../src/services/risk.service.js').then((m) => m.recordTradeClosed({
+    day: todayIst(), mode: 'paper', netPnl: -300, grossPnl: -250, charges: 50, tradeId: opened.position.id, exitReason: 'STOP_LOSS',
+  }));
+  const state = await getRiskState(todayIst(), 'paper');
+  assert.equal(state.reentry_blocked, true);
+  assert.equal(state.last_exit_reason, 'STOP_LOSS');
+  const gate = await evaluateEntryGate({ mode: 'paper' });
+  assert.ok(gate.reasons.some((r) => /Re-entry after STOP_LOSS/i.test(r)));
+});
+
+test('Performance intelligence computes after-cost metrics, MFE/MAE fields and weaknesses', async () => {
+  await resetDb();
+  const now = new Date('2026-12-16T05:00:00.000Z');
+  const limits = await computeRiskLimits();
+  const plan = buildPositionPlan({ limits, entryPremium: 20, lotSize: 65, mode: 'paper' });
+  const decision = await insertDecision(now);
+  const opened = await placePaperEntry({ decision, contract: TEST_CONTRACT, entryPrice: 20, plan, reason: 'test entry', now });
+  await closePosition(opened.position.id, { exitPrice: 28, reason: 'TARGET', mode: 'paper' });
+
+  const perf = await getPerformanceIntelligence({ mode: 'paper', persist: true, actor: 'tester' });
+  assert.equal(perf.metrics.trades, 1);
+  assert.equal(perf.metrics.win_rate, 100);
+  assert.ok(perf.metrics.net_pnl > 0);
+  assert.ok(perf.metrics.charges_total > 0);
+  assert.ok(perf.metrics.charges_per_trade > 0);
+  assert.ok('avg_mfe' in perf.metrics && 'avg_mae' in perf.metrics && 'exit_efficiency_pct' in perf.metrics);
+  assert.ok(perf.weaknesses.some((w) => /Small sample/i.test(w.finding)));
+  assert.ok(perf.snapshot_id > 0);
+  const snapshot = await query(`SELECT count(*)::int AS count FROM performance_snapshots`);
+  assert.equal(snapshot.rows[0].count, 1);
+});
+
+test('Trailing-stop comparison: out-of-sample split, charges, small-sample rejection and persistence', async () => {
+  await resetDb();
+  const candles = makeCandles({ count: 200, start: 50, step: 1, direction: 'up', startTime: Date.UTC(2026, 11, 17, 3, 45) });
+  for (const c of candles) {
+    await query(
+      `INSERT INTO candles (instrument_token, interval, ts, open, high, low, close, volume, source, is_complete)
+       VALUES (5001,'FIVE_MINUTE',$1,$2,$3,$4,$5,$6,'angel_one',true)`,
+      [c.ts, c.open, c.high, c.low, c.close, c.volume],
+    );
+  }
+  await assert.rejects(() => runTrailingComparison({ timeframe: '5m' }), /option premium/);
+  const result = await runTrailingComparison({ execution_instrument_token: 5001, timeframe: '5m', capital: 6500 });
+  assert.equal(result.selection, null);
+  assert.ok(result.results.length >= 6);
+  assert.ok(result.out_of_sample_start > result.in_sample_end);
+  assert.ok(result.execution.note.includes('no trailing configuration is selected', ) || result.note.toLowerCase().includes('no trailing configuration is selected'));
+  for (const row of result.results) {
+    assert.ok(row.run_id > 0);
+    assert.ok(row.in_sample && row.out_of_sample && row.combined);
+    assert.equal(row.sufficient_sample, row.status === 'EVALUATED');
+    if (!row.sufficient_sample) assert.equal(row.status, 'REJECTED_SMALL_SAMPLE');
+    assert.ok(row.by_volatility && row.by_volatility.out_of_sample);
+  }
+  const stored = await query(`SELECT count(*)::int AS count FROM backtest_runs WHERE strategy_key LIKE 'TRAILING_COMPARISON:%'`);
+  assert.equal(stored.rows[0].count, result.results.length);
+  const versions = await query(`SELECT count(*)::int AS count FROM strategy_versions`);
+  assert.ok(versions.rows[0].count >= 3);
+});

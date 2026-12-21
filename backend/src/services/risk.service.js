@@ -1,0 +1,669 @@
+import { config } from '../config.js';
+import { one, query, many } from '../db.js';
+import { todayIst, canEnterNewTrade, istParts } from '../lib/time.js';
+import { calculateOrderCharges, roundTripCharges } from '../lib/charges.js';
+import { audit, logEvent } from './audit.service.js';
+
+// Hard safety ceilings. UI configuration may lower these values but can never
+// exceed them. The database also enforces matching CHECK constraints.
+export const HARD_RISK_CEILINGS = Object.freeze({
+  max_trades_per_day: 5,
+  max_daily_loss_pct: 20,
+  risk_per_trade_pct: 10,
+  max_capital_per_trade_pct: 100,
+  max_consecutive_losses: 5,
+  stop_loss_pct: 50,
+  target_pct: 200,
+  trailing_stop_pct: 30,
+  trail_activation_pct: 100,
+  max_holding_minutes: 240,
+  slippage_pct: 2,
+  quality_min_score: 100,
+});
+
+export const RISK_ENGINE_VERSION = 'risk-v2';
+
+const round2 = (value) => Math.round(Number(value) * 100) / 100;
+
+export async function getCapital() {
+  const row = await one(`SELECT value FROM app_settings WHERE key = 'trading_capital'`);
+  const value = row?.value;
+  const parsed = Number(value);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : config.defaultStartingCapital;
+}
+
+export async function setCapital(capital, actor = 'operator') {
+  const value = Number(capital);
+  if (!Number.isFinite(value) || value <= 0) {
+    const error = new Error('Capital must be a positive number.');
+    error.status = 422;
+    throw error;
+  }
+  await query(
+    `INSERT INTO app_settings (key, value, updated_at) VALUES ('trading_capital', to_jsonb($1::numeric), now())
+     ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()`,
+    [value],
+  );
+  await audit(actor, 'set_trading_capital', 'app_settings', 'trading_capital', { capital: value });
+  return value;
+}
+
+export async function getMaxTradesPerDay() {
+  const row = await one(`SELECT value FROM app_settings WHERE key = 'max_trades_per_day'`);
+  const parsed = Number(row?.value);
+  const fallback = Number.isFinite(parsed) && parsed >= 1 ? Math.floor(parsed) : config.maxTradesPerDay;
+  return Math.max(1, Math.min(HARD_RISK_CEILINGS.max_trades_per_day, fallback));
+}
+
+// The risk_limits row is authoritative; app_settings can only lower it.
+export async function setMaxTradesPerDay(value, actor = 'operator') {
+  const parsed = Number(value);
+  if (!Number.isFinite(parsed) || parsed < 1 || parsed > HARD_RISK_CEILINGS.max_trades_per_day) {
+    const error = new Error(`Max trades per day must be between 1 and ${HARD_RISK_CEILINGS.max_trades_per_day} (hard limit).`);
+    error.status = 422;
+    throw error;
+  }
+  const v = Math.floor(parsed);
+  await getRiskLimitProfile();
+  await query(`UPDATE risk_limits SET max_trades_per_day = $1, updated_at = now() WHERE profile = 'default'`, [v]);
+  await query(
+    `INSERT INTO app_settings (key, value, updated_at) VALUES ('max_trades_per_day', to_jsonb($1::int), now())
+     ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()`,
+    [v],
+  );
+  await audit(actor, 'set_max_trades_per_day', 'risk_limits', 'default', { value: v });
+  return v;
+}
+
+export async function getRiskLimitProfile() {
+  let row = await one(`SELECT * FROM risk_limits WHERE profile = 'default' LIMIT 1`);
+  if (!row) {
+    const inserted = await query(`INSERT INTO risk_limits (profile) VALUES ('default') RETURNING *`);
+    row = inserted.rows[0];
+  }
+  return row;
+}
+
+export async function computeRiskLimits() {
+  const [capital, profile, appTrades] = await Promise.all([
+    getCapital(),
+    getRiskLimitProfile(),
+    getMaxTradesPerDay(),
+  ]);
+  const pct = (value) => (capital * Number(value)) / 100;
+  const hardTrades = Math.max(1, Math.min(
+    HARD_RISK_CEILINGS.max_trades_per_day,
+    Math.floor(Number(profile.max_trades_per_day) || 1),
+  ));
+  const riskPerTradePct = Math.min(HARD_RISK_CEILINGS.risk_per_trade_pct, Math.max(0.1, Number(profile.risk_per_trade_pct ?? 6)));
+  return {
+    capital,
+    max_capital_per_trade: round2(pct(profile.max_capital_per_trade_pct)),
+    max_daily_loss: round2(pct(Math.min(HARD_RISK_CEILINGS.max_daily_loss_pct, Number(profile.max_daily_loss_pct)))),
+    max_trades_per_day: Math.min(hardTrades, appTrades),
+    max_consecutive_losses: Number(profile.max_consecutive_losses),
+    stop_loss_pct: Number(profile.stop_loss_pct),
+    target_pct: Number(profile.target_pct),
+    trailing_stop_pct: Number(profile.trailing_stop_pct),
+    trail_activation_pct: Number(profile.trail_activation_pct),
+    trailing_mode: profile.trailing_mode || 'fixed_pct',
+    trailing_vol_multiplier: Number(profile.trailing_vol_multiplier ?? 2),
+    risk_per_trade_pct: riskPerTradePct,
+    risk_budget: round2(pct(riskPerTradePct)),
+    max_holding_minutes: Number(profile.max_holding_minutes ?? 90),
+    slippage_pct: Number(profile.slippage_pct ?? 0.25),
+    allow_reentry_after_stop: Boolean(profile.allow_reentry_after_stop),
+    eod_exit_time: profile.eod_exit_time || '15:05',
+    quality_min_score: Number(profile.quality_min_score ?? 55),
+    max_open_positions: 1,
+  };
+}
+
+async function recordConfigVersion(kind, snapshot, actor, reason) {
+  try {
+    const countRow = await one(`SELECT count(*)::int AS count FROM config_versions WHERE kind = $1`, [kind]);
+    const version = `v${(countRow?.count ?? 0) + 1}`;
+    await query(
+      `INSERT INTO config_versions (actor, kind, version, config, reason) VALUES ($1,$2,$3,$4::jsonb,$5)`,
+      [actor ?? 'operator', kind, version, JSON.stringify(snapshot), reason ?? null],
+    );
+  } catch (error) {
+    await logEvent('warn', 'risk', 'Config version could not be persisted.', { error: error.message });
+  }
+}
+
+export async function updateRiskLimits(body, actor = 'operator') {
+  const profile = await getRiskLimitProfile();
+  const columns = {
+    max_capital_per_trade_pct: ['max_capital_per_trade_pct', 1, 100],
+    max_daily_loss_pct: ['max_daily_loss_pct', 0.1, 100],
+    max_consecutive_losses: ['max_consecutive_losses', 1, 20],
+    stop_loss_pct: ['stop_loss_pct', 0.5, 90],
+    target_pct: ['target_pct', 1, 500],
+    trailing_stop_pct: ['trailing_stop_pct', 0.5, 90],
+    trail_activation_pct: ['trail_activation_pct', 0.5, 500],
+    risk_per_trade_pct: ['risk_per_trade_pct', 0.1, 100],
+    trailing_vol_multiplier: ['trailing_vol_multiplier', 0.5, 10],
+    max_holding_minutes: ['max_holding_minutes', 1, 1000],
+    slippage_pct: ['slippage_pct', 0, 10],
+    quality_min_score: ['quality_min_score', 0, 100],
+  };
+  const updates = [];
+  const params = [];
+  for (const [key, [column, min, max]] of Object.entries(columns)) {
+    if (body[key] === undefined) continue;
+    const value = Number(body[key]);
+    if (!Number.isFinite(value) || value < min || value > max) {
+      const error = new Error(`${key} must be between ${min} and ${max}.`);
+      error.status = 422;
+      throw error;
+    }
+    const ceiling = HARD_RISK_CEILINGS[key];
+    if (ceiling != null && value > ceiling) {
+      const error = new Error(`${key} cannot exceed the hard risk limit ${ceiling}.`);
+      error.status = 422;
+      throw error;
+    }
+    params.push(column === 'max_holding_minutes' ? Math.floor(value) : value);
+    updates.push(`${column} = $${params.length}`);
+  }
+  if (body.trailing_mode !== undefined) {
+    if (!['fixed_pct', 'ratchet', 'volatility'].includes(String(body.trailing_mode))) {
+      const error = new Error('trailing_mode must be fixed_pct, ratchet or volatility.');
+      error.status = 422;
+      throw error;
+    }
+    params.push(String(body.trailing_mode));
+    updates.push(`trailing_mode = $${params.length}`);
+  }
+  if (body.allow_reentry_after_stop === true) {
+    const error = new Error('Automatic re-entry after a stop-loss or trailing-stop exit cannot be enabled.');
+    error.status = 422;
+    throw error;
+  }
+  if (body.eod_exit_time !== undefined) {
+    if (!/^\d{2}:\d{2}$/.test(String(body.eod_exit_time))) {
+      const error = new Error('eod_exit_time must use HH:MM (IST).');
+      error.status = 422;
+      throw error;
+    }
+    params.push(String(body.eod_exit_time));
+    updates.push(`eod_exit_time = $${params.length}`);
+  }
+  if (updates.length) {
+    params.push(profile.id);
+    await query(`UPDATE risk_limits SET ${updates.join(', ')}, updated_at = now() WHERE id = $${params.length}`, params);
+  }
+  if (body.max_trades_per_day !== undefined) await setMaxTradesPerDay(body.max_trades_per_day, actor);
+  if (body.capital !== undefined) await setCapital(body.capital, actor);
+  await audit(actor, 'update_risk_limits', 'risk_limits', profile.id, body);
+  const limits = await computeRiskLimits();
+  await recordConfigVersion('risk_limits', limits, actor, 'risk limits update');
+  return limits;
+}
+
+export async function ensureRiskState(day = todayIst(), mode = 'paper') {
+  const inserted = await query(
+    `INSERT INTO risk_state (day, mode) VALUES ($1,$2)
+     ON CONFLICT (day, mode) DO NOTHING
+     RETURNING *`,
+    [day, mode],
+  );
+  if (inserted.rows[0]) return inserted.rows[0];
+  return one(`SELECT * FROM risk_state WHERE day = $1 AND mode = $2`, [day, mode]);
+}
+
+export async function getRiskState(day = todayIst(), mode = 'paper') {
+  const state = await ensureRiskState(day, mode);
+  const capital = await getCapital();
+  const limits = await computeRiskLimits();
+  return {
+    ...state,
+    realised_pnl: Number(state.realised_pnl),
+    unrealised_pnl: Number(state.unrealised_pnl ?? 0),
+    reentry_blocked: Boolean(state.reentry_blocked),
+    equity: Number(capital) + Number(state.realised_pnl),
+    limits,
+  };
+}
+
+export async function setHalt(active, reason, mode = 'paper', actor = 'operator', lockSource = null) {
+  const state = await ensureRiskState(todayIst(), mode);
+  await query(
+    `UPDATE risk_state SET halted = $1, halt_reason = $2, lock_source = $3, updated_at = now() WHERE id = $4`,
+    [Boolean(active), active ? (reason || 'Operator halt') : null, active ? (lockSource || 'operator') : null, state.id],
+  );
+  await audit(actor, active ? 'risk_halt' : 'risk_resume', 'risk_state', state.id, { reason });
+  await logEvent(active ? 'warn' : 'info', 'risk', active ? `Trading halted: ${reason || 'operator'}` : 'Trading halt cleared.');
+  return getRiskState(todayIst(), mode);
+}
+
+// Persistent emergency risk lock. Stored in app_settings so it survives restarts
+// and applies across days until an operator clears it.
+export async function getEmergencyLock() {
+  const row = await one(`SELECT value FROM app_settings WHERE key = 'emergency_lock'`);
+  const value = row?.value && typeof row.value === 'object' ? row.value : {};
+  return { active: value.active === true, reason: value.reason ?? null, actor: value.actor ?? null, since: value.since ?? null };
+}
+
+export async function setEmergencyLock(active, reason, actor = 'operator') {
+  const payload = active
+    ? { active: true, reason: reason || 'Emergency risk lock engaged.', actor, since: new Date().toISOString() }
+    : { active: false, reason: null, actor, since: null };
+  await query(
+    `INSERT INTO app_settings (key, value, updated_at) VALUES ('emergency_lock', $1::jsonb, now())
+     ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()`,
+    [JSON.stringify(payload)],
+  );
+  await audit(actor, active ? 'emergency_risk_lock' : 'emergency_risk_unlock', 'app_settings', 'emergency_lock', payload);
+  await logEvent(active ? 'error' : 'info', 'risk', active ? `Emergency risk lock ENGAGED: ${payload.reason}` : 'Emergency risk lock cleared.');
+  if (active) await setHalt(true, payload.reason, 'paper', actor, 'emergency');
+  return payload;
+}
+
+// Risk of one trade at its initial stop, including brokerage, statutory charges
+// and estimated slippage on entry and exit fills.
+export function calculateTradeRisk({
+  premium,
+  stopLoss,
+  quantity,
+  slippagePct = 0,
+  entryCharges = null,
+  exitCharges = null,
+}) {
+  const entry = Number(premium);
+  const stop = Number(stopLoss);
+  const qty = Number(quantity);
+  const slip = Math.max(0, Number(slippagePct) || 0);
+  const entryFill = round2(entry * (1 + slip / 100));
+  const stopFill = round2(stop * (1 - slip / 100));
+  const entryOrder = entryCharges ?? calculateOrderCharges({ premium: entryFill, quantity: qty, side: 'BUY' });
+  const exitOrder = exitCharges ?? calculateOrderCharges({ premium: Math.max(0.05, stopFill), quantity: qty, side: 'SELL' });
+  const grossRisk = round2((entryFill - stopFill) * qty);
+  const charges = round2(entryOrder.total + exitOrder.total);
+  const totalRisk = round2(grossRisk + charges);
+  return {
+    entry_fill: entryFill,
+    stop_fill: stopFill,
+    gross_risk: grossRisk,
+    charges,
+    total_risk: totalRisk,
+    slippage_pct: slip,
+    breakdown: { entry_charges: entryOrder.total, exit_charges: exitOrder.total },
+  };
+}
+
+// Daily loss enforcement uses realised P&L + unrealised P&L + charges.
+export async function computeDailyPnl({ day = todayIst(), mode = 'paper', state = null, limits = null } = {}) {
+  const riskState = state ?? await ensureRiskState(day, mode);
+  const effectiveLimits = limits ?? await computeRiskLimits();
+  const open = await many(`SELECT * FROM positions WHERE mode = $1 AND status = 'OPEN'`, [mode]);
+  let unrealisedGross = 0;
+  let openCharges = 0;
+  const details = [];
+  for (const p of open) {
+    const entry = Number(p.entry_price);
+    const current = p.current_price == null ? entry : Number(p.current_price);
+    const qty = Number(p.quantity);
+    const unrealised = round2((current - entry) * qty);
+    const entryCharge = p.entry_charges != null ? Number(p.entry_charges)
+      : (p.charges != null && Number(p.charges) > 0 ? Number(p.charges) : calculateOrderCharges({ premium: entry, quantity: qty, side: 'BUY' }).total);
+    const exitCharge = calculateOrderCharges({ premium: Math.max(0.05, current), quantity: qty, side: 'SELL' }).total;
+    unrealisedGross += unrealised;
+    openCharges += entryCharge + exitCharge;
+    details.push({ position_id: p.id, unrealised_gross: unrealised, entry_charge: round2(entryCharge), exit_charge: round2(exitCharge) });
+  }
+  const realised = Number(riskState.realised_pnl) || 0;
+  const unrealisedNet = round2(unrealisedGross - openCharges);
+  const dayPnl = round2(realised + unrealisedNet);
+  const maxDailyLoss = Number(effectiveLimits.max_daily_loss) || 0;
+  const lossUtilizationPct = maxDailyLoss > 0 ? Math.max(0, Math.min(100, round2((-dayPnl / maxDailyLoss) * 100))) : 0;
+  return {
+    day,
+    mode,
+    realised_pnl: round2(realised),
+    unrealised_gross: round2(unrealisedGross),
+    open_charges: round2(openCharges),
+    unrealised_net: unrealisedNet,
+    day_pnl: dayPnl,
+    max_daily_loss: maxDailyLoss,
+    loss_utilization_pct: lossUtilizationPct,
+    loss_breached: maxDailyLoss > 0 && dayPnl <= -maxDailyLoss,
+    open_positions: open.length,
+    details,
+  };
+}
+
+// Persist every risk calculation for audit.
+export async function logRiskCalculation({ mode = 'paper', decisionId = null, allowed, reasons = [], inputs = null, result = null, version = RISK_ENGINE_VERSION }) {
+  await query(
+    `INSERT INTO risk_calculations (mode, decision_id, allowed, version, reasons, inputs, result)
+     VALUES ($1,$2,$3,$4,$5::jsonb,$6::jsonb,$7::jsonb)`,
+    [mode, decisionId, Boolean(allowed), version, JSON.stringify(reasons ?? []), JSON.stringify(inputs ?? {}), JSON.stringify(result ?? {})],
+  );
+}
+
+// Full entry gate. Returns precise reasons for any block.
+export async function evaluateEntryGate({ mode = 'paper', now = new Date(), openPositions = 0 } = {}) {
+  const day = todayIst(now);
+  const state = await getRiskState(day, mode);
+  const limits = state.limits;
+  const reasons = [];
+  const checks = [];
+  const addCheck = (key, label, pass, detail) => {
+    checks.push({ key, label, status: pass ? 'PASS' : 'FAIL', detail });
+    if (!pass) reasons.push(detail);
+  };
+
+  const sessionCheck = canEnterNewTrade(now);
+  addCheck('market_session', 'Market session', sessionCheck.allowed, sessionCheck.allowed ? 'Market is open and after the no-trade time.' : sessionCheck.reason);
+
+  const emergency = await getEmergencyLock();
+  addCheck('emergency_lock', 'Emergency risk lock', !emergency.active, emergency.active ? `Emergency risk lock active: ${emergency.reason || 'engaged'}.` : 'No emergency lock.');
+
+  addCheck('risk_halt', 'Daily risk halt', !state.halted, state.halted ? `Trading is halted: ${state.halt_reason || 'risk halt'}.` : 'Trading is not halted.');
+
+  const tradesOpened = Number(state.trades_opened);
+  addCheck('daily_trade_cap', 'Daily trade cap', tradesOpened < limits.max_trades_per_day,
+    tradesOpened >= limits.max_trades_per_day
+      ? `Maximum trades per day reached (${tradesOpened}/${limits.max_trades_per_day}).`
+      : `${tradesOpened}/${limits.max_trades_per_day} trades opened today.`);
+
+  addCheck('consecutive_losses', 'Consecutive losses', Number(state.consecutive_losses) < limits.max_consecutive_losses,
+    Number(state.consecutive_losses) >= limits.max_consecutive_losses
+      ? `Consecutive-loss limit reached (${state.consecutive_losses}/${limits.max_consecutive_losses}).`
+      : `${state.consecutive_losses}/${limits.max_consecutive_losses} consecutive losses.`);
+
+  const daily = await computeDailyPnl({ day, mode, state, limits });
+  addCheck('daily_loss_limit', 'Daily loss limit', !daily.loss_breached,
+    daily.loss_breached
+      ? `Daily loss limit reached (₹${Math.abs(daily.day_pnl).toFixed(2)} of ₹${daily.max_daily_loss}).`
+      : `Day P&L ₹${daily.day_pnl.toFixed(2)} (realised + unrealised - charges) of ₹${daily.max_daily_loss} limit.`);
+
+  addCheck('reentry_after_stop', 'Re-entry after stop', !state.reentry_blocked || limits.allow_reentry_after_stop,
+    state.reentry_blocked && !limits.allow_reentry_after_stop
+      ? `Re-entry after ${state.last_exit_reason || 'STOP_LOSS / TRAILING_STOP'} exit is blocked for the day.`
+      : 'No stop-exit re-entry block.');
+
+  addCheck('open_position_slot', 'Open position slot', openPositions < limits.max_open_positions,
+    openPositions >= limits.max_open_positions
+      ? `Maximum open positions reached (${openPositions}/${limits.max_open_positions}).`
+      : `${openPositions}/${limits.max_open_positions} open positions.`);
+
+  const remaining = Math.max(0, limits.max_trades_per_day - tradesOpened);
+  return {
+    allowed: reasons.length === 0,
+    reasons,
+    checks,
+    state,
+    limits,
+    trades_today: tradesOpened,
+    remaining,
+    capital: limits.capital,
+    daily_pnl: daily,
+  };
+}
+
+export function buildPositionPlan({ limits, entryPremium, lotSize, mode = 'paper' }) {
+  const premium = Number(entryPremium);
+  const lot = Number(lotSize) || 1;
+  if (!Number.isFinite(premium) || premium <= 0) throw new Error('Entry premium is invalid.');
+  const maxPerTrade = Number(limits.max_capital_per_trade);
+  const capital = Number(limits.capital);
+  const slippagePct = Number(limits.slippage_pct ?? 0);
+  let lots = Math.floor(maxPerTrade / (premium * lot));
+  lots = Math.max(0, Math.min(lots, Math.floor(capital / (premium * lot))));
+  if (lots < 1) lots = 0;
+  if (lots === 0) {
+    const oneLotCost = premium * lot + roundTripCharges({ entryPremium: premium, exitPremium: premium, quantity: lot });
+    return {
+      ok: false,
+      reason: `One lot needs about ₹${Math.ceil(oneLotCost)} including charges; per-trade cap is ₹${Math.round(maxPerTrade)}.`,
+    };
+  }
+  // Use one lot by default (maximum one trade per day operating preference).
+  lots = 1;
+  const quantity = lots * lot;
+  const stopLoss = Math.round(premium * (1 - limits.stop_loss_pct / 100) * 100) / 100;
+  const target = Math.round(premium * (1 + limits.target_pct / 100) * 100) / 100;
+  const trailActivation = Math.round(premium * (1 + limits.trail_activation_pct / 100) * 100) / 100;
+  const risk = calculateTradeRisk({ premium, stopLoss, quantity, slippagePct });
+  const maxRisk = risk.total_risk;
+  const requiredCapital = round2(risk.entry_fill * quantity + risk.breakdown.entry_charges);
+  if (requiredCapital > capital) {
+    return { ok: false, reason: `Required capital ₹${requiredCapital} exceeds available ₹${capital}.` };
+  }
+  // Per-trade risk budget. Enforced whenever the limits carry a budget (all
+  // production paths). One indivisible lot above the budget is rejected.
+  const hasBudget = limits.risk_budget != null || limits.risk_per_trade_pct != null;
+  const riskBudget = limits.risk_budget != null
+    ? Number(limits.risk_budget)
+    : round2((capital * Number(limits.risk_per_trade_pct)) / 100);
+  const riskPctOfCapital = capital > 0 ? round2((maxRisk / capital) * 100) : null;
+  const trailingMode = limits.trailing_mode || 'fixed_pct';
+  const basePlan = {
+    lots,
+    lot_size: lot,
+    quantity,
+    entry_price: premium,
+    stop_loss: stopLoss,
+    target,
+    trailing_mode: trailingMode,
+    trailing_stop_pct: limits.trailing_stop_pct,
+    trailing_vol_multiplier: limits.trailing_vol_multiplier ?? null,
+    trail_activation: trailActivation,
+    max_risk: maxRisk,
+    risk_budget: hasBudget ? riskBudget : null,
+    risk_pct_of_capital: riskPctOfCapital,
+    risk_breakdown: risk,
+    estimated_entry_charges: risk.breakdown.entry_charges,
+    estimated_exit_charges: risk.breakdown.exit_charges,
+    estimated_charges: round2(risk.breakdown.entry_charges + risk.breakdown.exit_charges),
+    required_capital: requiredCapital,
+    slippage_pct: slippagePct,
+    mode,
+  };
+  if (hasBudget && maxRisk > riskBudget) {
+    return {
+      ...basePlan,
+      ok: false,
+      reason: `One indivisible lot risks ₹${maxRisk} including charges and slippage; per-trade risk budget is ₹${riskBudget} (${limits.risk_per_trade_pct ?? round2((riskBudget / capital) * 100)}% of ₹${capital}).`,
+    };
+  }
+  return { ok: true, ...basePlan };
+}
+
+export async function recordTradeOpened({ day = todayIst(), mode = 'paper' } = {}) {
+  await ensureRiskState(day, mode);
+  await query(
+    `UPDATE risk_state SET trades_opened = trades_opened + 1, updated_at = now()
+      WHERE day = $1 AND mode = $2`,
+    [day, mode],
+  );
+}
+
+export async function recordTradeClosed({ day, mode = 'paper', netPnl, grossPnl = null, charges = null, tradeId = null, exitReason = null }) {
+  const targetDay = day || todayIst();
+  const state = await ensureRiskState(targetDay, mode);
+  const limits = await computeRiskLimits();
+  const isLoss = Number(netPnl) < 0;
+  const storedGross = grossPnl == null ? Number(netPnl) : Number(grossPnl);
+  const storedCharges = charges == null ? 0 : Number(charges);
+  const consecutive = isLoss ? Number(state.consecutive_losses) + 1 : 0;
+  const newRealised = Number(state.realised_pnl) + Number(netPnl);
+  const halted = consecutive >= limits.max_consecutive_losses || newRealised <= -limits.max_daily_loss;
+  const haltReason = halted
+    ? (consecutive >= limits.max_consecutive_losses ? 'Consecutive-loss limit reached.' : 'Daily loss limit reached.')
+    : null;
+  const stopExit = ['STOP_LOSS', 'TRAILING_STOP'].includes(String(exitReason || '').toUpperCase());
+  const reentryBlocked = stopExit && !limits.allow_reentry_after_stop;
+  await query(
+    `UPDATE risk_state
+        SET realised_pnl = $1, consecutive_losses = $2, halted = $3, halt_reason = $4,
+            charges_today = charges_today + $7,
+            reentry_blocked = reentry_blocked OR $8,
+            last_exit_reason = COALESCE($9, last_exit_reason),
+            updated_at = now()
+      WHERE day = $5 AND mode = $6`,
+    [newRealised, consecutive, halted, haltReason, targetDay, mode, storedCharges, reentryBlocked, exitReason ?? null],
+  );
+  await query(
+    `INSERT INTO daily_performance (day, mode, gross_pnl, charges, net_pnl, trades, wins, losses)
+     VALUES ($1,$2,$3,$4,$5,1,$6,$7)
+     ON CONFLICT (day, mode) DO UPDATE SET
+       gross_pnl = daily_performance.gross_pnl + EXCLUDED.gross_pnl,
+       charges = daily_performance.charges + EXCLUDED.charges,
+       net_pnl = daily_performance.net_pnl + EXCLUDED.net_pnl,
+       trades = daily_performance.trades + 1,
+       wins = daily_performance.wins + EXCLUDED.wins,
+       losses = daily_performance.losses + EXCLUDED.losses,
+       updated_at = now()`,
+    [targetDay, mode, storedGross, storedCharges, Number(netPnl), isLoss ? 0 : 1, isLoss ? 1 : 0],
+  );
+  if (halted) await logEvent('warn', 'risk', `Risk halt activated: ${haltReason}`);
+  if (reentryBlocked) await logEvent('info', 'risk', `Automatic re-entry blocked after ${exitReason} exit.`);
+}
+
+export async function riskExposure(mode = 'paper') {
+  const day = todayIst();
+  const state = await getRiskState(day, mode);
+  const limits = state.limits;
+  const positions = await many(`SELECT * FROM positions WHERE mode = $1 AND status = 'OPEN'`, [mode]);
+  const daily = await computeDailyPnl({ day, mode, state, limits });
+  const gate = await evaluateEntryGate({ mode, openPositions: positions.length });
+  const deployed = positions.reduce((sum, p) => sum + Number(p.entry_price) * Number(p.quantity), 0);
+  const unrealised = positions.reduce((sum, p) => sum + (Number(p.current_price ?? p.entry_price) - Number(p.entry_price)) * Number(p.quantity), 0);
+  const equity = round2(Number(limits.capital) + Number(state.realised_pnl) + unrealised);
+  const openRisk = positions.reduce((sum, p) => {
+    const entry = Number(p.entry_price);
+    const stop = Number(p.trailing_stop ?? p.stop_loss ?? entry);
+    const qty = Number(p.quantity);
+    return sum + Math.max(0, (entry - stop) * qty) + Number(p.entry_charges ?? p.charges ?? 0);
+  }, 0);
+  const riskUtilizationPct = limits.risk_budget > 0 ? round2((openRisk / limits.risk_budget) * 100) : 0;
+  const positionViews = positions.map((p) => {
+    const entry = Number(p.entry_price);
+    const current = p.current_price == null ? entry : Number(p.current_price);
+    const initialStop = Number(p.initial_stop_loss ?? p.stop_loss ?? 0);
+    const trail = p.trailing_stop == null ? null : Number(p.trailing_stop);
+    return {
+      ...p,
+      entry_price: entry,
+      current_price: current,
+      initial_stop_loss: initialStop || null,
+      stop_loss: p.stop_loss == null ? null : Number(p.stop_loss),
+      trailing_stop: trail,
+      trailing_mode: p.trailing_mode ?? limits.trailing_mode,
+      effective_stop: Math.max(initialStop || 0, trail == null ? 0 : trail) || null,
+      unrealised_pnl: round2((current - entry) * Number(p.quantity)),
+      holding_minutes: p.opened_at ? round2((Date.now() - new Date(p.opened_at).getTime()) / 60_000) : null,
+    };
+  });
+  const usage = {
+    open_positions: positions.length,
+    max_open_positions: limits.max_open_positions,
+    trades_today: Number(state.trades_opened),
+    max_trades_per_day: limits.max_trades_per_day,
+    trades_remaining: Math.max(0, limits.max_trades_per_day - Number(state.trades_opened)),
+    consecutive_losses: Number(state.consecutive_losses),
+    max_consecutive_losses: limits.max_consecutive_losses,
+    capital_deployed: round2(deployed),
+    capital_deployed_pct: limits.capital > 0 ? round2((deployed / limits.capital) * 100) : 0,
+    day_net_pnl: daily.day_pnl,
+    realised_pnl: daily.realised_pnl,
+    unrealised_net: daily.unrealised_net,
+    day_loss_budget_pct: daily.loss_utilization_pct,
+    daily_loss_utilization_pct: daily.loss_utilization_pct,
+    max_daily_loss: limits.max_daily_loss,
+    risk_budget: limits.risk_budget,
+    open_risk: round2(openRisk),
+    risk_utilization_pct: riskUtilizationPct,
+    risk_per_trade_pct: limits.risk_per_trade_pct,
+    trailing_mode: limits.trailing_mode,
+    reentry_blocked: state.reentry_blocked,
+    halted: state.halted,
+  };
+  const checklist = gate.checks;
+  const latestDecision = await one(
+    `SELECT id, ts, decision, status, reasons, quality_score, market_condition
+       FROM trade_decisions ORDER BY ts DESC LIMIT 1`,
+  );
+  // Live analysis context from the latest scanner snapshot. It supplies the
+  // quality score and market condition when the latest decision row predates
+  // those fields or has none.
+  let liveQuality = null;
+  let liveCondition = null;
+  let liveCapturedAt = null;
+  try {
+    const { lastScannerSnapshot } = await import('./agent/agent.service.js');
+    const snapshot = lastScannerSnapshot();
+    liveQuality = snapshot?.trade_quality ?? null;
+    liveCondition = snapshot?.market_engines?.market_condition ?? null;
+    liveCapturedAt = snapshot?.captured_at ?? null;
+  } catch {
+    liveQuality = null;
+    liveCondition = null;
+  }
+  const latest = latestDecision
+    ? {
+        id: latestDecision.id,
+        ts: latestDecision.ts,
+        decision: latestDecision.decision,
+        status: latestDecision.status,
+        reasons: Array.isArray(latestDecision.reasons) ? latestDecision.reasons : [],
+        rejection_reason: (Array.isArray(latestDecision.reasons) && latestDecision.reasons[0]) || null,
+        quality_score: latestDecision.quality_score ?? liveQuality,
+        market_condition: latestDecision.market_condition ?? liveCondition,
+        quality_source: latestDecision.quality_score ? 'decision' : (liveQuality ? 'live_analysis' : null),
+        condition_source: latestDecision.market_condition ? 'decision' : (liveCondition ? 'live_analysis' : null),
+      }
+    : null;
+  return {
+    mode,
+    day,
+    latest_decision: latest,
+    live_context: {
+      trade_quality: liveQuality,
+      market_condition: liveCondition,
+      captured_at: liveCapturedAt,
+    },
+    state,
+    halted: Boolean(state.halted),
+    halt_reason: state.halt_reason,
+    emergency_lock: await getEmergencyLock(),
+    open_positions: positions.length,
+    positions: positionViews,
+    capital_deployed: round2(deployed),
+    available_capital: Math.max(0, round2(equity - deployed)),
+    account: {
+      capital: limits.capital,
+      equity,
+      available_cash: Math.max(0, round2(equity - deployed)),
+    },
+    daily_pnl: daily,
+    usage,
+    limits,
+    entry_gate: { allowed: gate.allowed, reasons: gate.reasons, remaining: gate.remaining },
+    checklist,
+    breaches: gate.reasons,
+  };
+}
+
+export async function riskLimitsPayload() {
+  const limits = await computeRiskLimits();
+  const profile = await getRiskLimitProfile();
+  return {
+    ...limits,
+    hard_ceilings: HARD_RISK_CEILINGS,
+    profile: {
+      max_capital_per_trade_pct: Number(profile.max_capital_per_trade_pct),
+      max_daily_loss_pct: Number(profile.max_daily_loss_pct),
+      trailing_stop_pct: Number(profile.trailing_stop_pct),
+      trail_activation_pct: Number(profile.trail_activation_pct),
+      trailing_mode: profile.trailing_mode,
+      risk_per_trade_pct: Number(profile.risk_per_trade_pct ?? 6),
+      max_trades_per_day: Number(profile.max_trades_per_day),
+      allow_reentry_after_stop: Boolean(profile.allow_reentry_after_stop),
+    },
+  };
+}

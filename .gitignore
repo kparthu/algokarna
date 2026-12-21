@@ -1,0 +1,18 @@
+
+# PostgreSQL database files
+.pgdata/
+
+# Database backups and recovery files
+.database-backups/
+
+# PostgreSQL temporary files
+*.log
+*.pid
+
+# Environment files
+
+.env.*
+!.env.example
+
+# Node dependencies
+node_modules/

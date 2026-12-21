@@ -1,0 +1,40 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" role="img" aria-labelledby="karnaMonoTitle karnaMonoDesc">
+  <title id="karnaMonoTitle">K.A.R.N.A. monochrome stamp</title>
+  <desc id="karnaMonoDesc">Single-colour segmented circular emblem for embossing, watermark overlays and low-ink printing.</desc>
+  <defs>
+    <path id="kArcTop" d="M44 256 A212 212 0 0 1 468 256" fill="none"/>
+    <path id="kArcBottom" d="M36 256 A220 220 0 0 0 476 256" fill="none"/>
+  </defs>
+
+  <g fill="none" stroke="#E9F4FB">
+    <circle cx="256" cy="256" r="253" stroke-width="1.1" opacity="0.7"/>
+    <circle cx="256" cy="256" r="245" stroke-width="2.6"/>
+    <circle cx="256" cy="256" r="237" stroke-width="5" stroke-dasharray="2 9" opacity="0.8"/>
+    <circle cx="256" cy="256" r="228" stroke-width="1.2"/>
+    <circle cx="256" cy="256" r="192" stroke-width="1.6"/>
+  </g>
+
+  <g stroke="#E9F4FB" stroke-width="3" stroke-linecap="square">
+    <line x1="256" y1="3" x2="256" y2="17"/>
+    <line x1="256" y1="495" x2="256" y2="509"/>
+    <line x1="3" y1="256" x2="17" y2="256"/>
+    <line x1="495" y1="256" x2="509" y2="256"/>
+  </g>
+
+  <g fill="#E9F4FB" font-family="'Bahnschrift Condensed', 'Arial Narrow', 'Roboto Condensed', sans-serif">
+    <text font-size="20" font-weight="600" letter-spacing="3">
+      <textPath href="#kArcTop" startOffset="50%" text-anchor="middle" textLength="424" lengthAdjust="spacing">KINETIC ALGORITHMIC RESEARCH</textPath>
+    </text>
+    <text font-size="17" font-weight="600" letter-spacing="4">
+      <textPath href="#kArcBottom" startOffset="50%" text-anchor="middle" textLength="230" lengthAdjust="spacing">NEURAL AGENT</textPath>
+    </text>
+  </g>
+
+  <g transform="translate(256 256) scale(.88) translate(-256 -256)" fill="#E9F4FB">
+    <path d="M215 53.2h36v405h-36z"/><path d="M143 84l37 31v290l-37 31z"/><path d="M74 195l36-33v200l-36-31z"/>
+    <path d="M285 60l36 10v50l40-33 30 22-76 63h-30z"/>
+    <path d="M215 201h110l90-71 22 27-98 80H215z"/><path d="M369 258l73-60 23 27-41 33 41 32-23 29z"/>
+    <path d="M215 280h122l100 76-22 29-97-69h-67v145h-36z"/>
+    <path d="M285 350l30-1 76 62-30 24-40-34v51l-36 11z"/>
+  </g>
+</svg>

@@ -1,0 +1,527 @@
+/* ==========================================================================
+   K.A.R.N.A. — DESKTOP READABILITY LAYER
+   Loaded last so it settles the type scale after styles.css, typography.css,
+   menu.css, market.css and console.css. Layout, theme and data are untouched:
+   only size, spacing and numeric alignment change.
+
+   Targets: page title 22–26px, section heading 17–19px, table header 13–14px,
+   table body 14–15px, badge 12–13px, secondary text 12px minimum, button 14px,
+   form label 12–13px, form input 14–15px.
+   ========================================================================== */
+
+/* --------------------------------------------------------------------------
+   Shared page furniture
+   -------------------------------------------------------------------------- */
+
+.page-title,
+.dash-title {
+  font-size: clamp(22px, 1.7vw, 26px);
+  letter-spacing: 0.12em;
+}
+
+.page-sub {
+  font-size: 14px;
+  line-height: 1.5;
+}
+
+.page-eyebrow {
+  font-size: 12px;
+}
+
+.plate-title {
+  font-size: 18px;
+}
+
+.plate-code {
+  font-size: 12px;
+}
+
+.state-tag {
+  font-size: 12px;
+}
+
+.ghost-btn,
+.angle-btn {
+  font-size: 14px;
+}
+
+.muted-note,
+.plate-note,
+.plate-line,
+.inline-note,
+.inline-alert,
+.notice {
+  font-size: 13px;
+  line-height: 1.55;
+}
+
+.matrix-row dt,
+.matrix-row dd {
+  font-size: 14px;
+}
+
+.matrix-row {
+  padding: 5px 0;
+}
+
+.readout-label {
+  font-size: 12px;
+}
+
+.readout-sub {
+  font-size: 12px;
+}
+
+/* Forms */
+
+.field > span,
+.field label {
+  font-size: 12px;
+  letter-spacing: 0.1em;
+}
+
+.field input,
+.field select,
+.field textarea,
+.market-select {
+  font-size: 14px;
+}
+
+/* Lists, tables and long text on the module decks */
+
+.list-item {
+  font-size: 13px;
+  padding: 9px 10px;
+}
+
+.list-item strong {
+  font-size: 14px;
+}
+
+.list-item small {
+  font-size: 12px;
+}
+
+.data-row {
+  font-size: 13px;
+  padding: 7px 8px;
+}
+
+.data-head {
+  font-size: 12px;
+}
+
+.trade-meta b,
+.trade-reasons b {
+  font-size: 11px;
+}
+
+.trade-reasons {
+  font-size: 13px;
+}
+
+.chat-msg p {
+  font-size: 14px;
+}
+
+.chat-msg small,
+.chat-sources {
+  font-size: 12px;
+}
+
+.probe-row {
+  font-size: 13px;
+}
+
+.probe-head {
+  font-size: 12px;
+}
+
+.probe-lat,
+.probe-empty {
+  font-size: 12px;
+}
+
+.ledger-report-meta > span {
+  font-size: 12px;
+}
+
+/* Trading readiness table on the Overview deck */
+
+.readiness-row {
+  font-size: 14px;
+  padding: 8px 0;
+  gap: 12px;
+}
+
+.readiness-head {
+  font-size: 13px;
+  padding-bottom: 6px;
+}
+
+.readiness-name {
+  font-size: 14px;
+}
+
+.readiness-detail {
+  font-size: 13px;
+  line-height: 1.45;
+}
+
+/* Navigation labels sit on fixed sprite plates; the type can grow without
+   changing the plate size. */
+
+.launcher-label {
+  font-size: 12px !important;
+}
+
+.launcher-more,
+.launcher-more span:last-child {
+  font-size: 12px;
+}
+
+.context-label {
+  font-size: 12px;
+}
+
+.context-more {
+  font-size: 12px;
+}
+
+/* Side rails: technical gauges stay compact, but no value is unreadable. */
+
+.core-panel .core-row {
+  font-size: 11px;
+}
+
+.core-name {
+  font-size: 12px;
+}
+
+.core-state {
+  font-size: 11px;
+}
+
+.core-head {
+  font-size: 13px;
+}
+
+.core-head .mono {
+  font-size: 11px;
+}
+
+.core-foot {
+  font-size: 10px;
+}
+
+.meter-name,
+.meter-value {
+  font-size: 10px;
+}
+
+.meter-tick {
+  font-size: 9px;
+}
+
+/* --------------------------------------------------------------------------
+   OPTION SCANNER (highest priority)
+   -------------------------------------------------------------------------- */
+
+.option-scanner-page .scanner-decision-mark > span {
+  font-size: 13px;
+}
+
+.option-scanner-page .scanner-decision-mark > small {
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.option-scanner-page .scanner-decision-detail > span {
+  font-size: 13px;
+  line-height: 1.4;
+}
+
+.option-scanner-page .scanner-decision-detail li {
+  font-size: 13px;
+  line-height: 1.45;
+}
+
+.option-scanner-page .scanner-model-block > span,
+.option-scanner-page .scanner-pcr-row > div > span {
+  font-size: 12px;
+}
+
+.option-scanner-page .scanner-model-block > small {
+  font-size: 12px;
+}
+
+.option-scanner-page .scanner-feed-strip {
+  font-size: 13px;
+  gap: 8px 20px;
+}
+
+.option-scanner-page .scanner-kicker {
+  font-size: 13px;
+}
+
+.option-scanner-page .scanner-category {
+  font-size: 12px;
+}
+
+.option-scanner-page .scanner-score-note {
+  font-size: 13px;
+}
+
+.option-scanner-page .scanner-score-strip span {
+  font-size: 12px;
+  letter-spacing: 0.05em;
+}
+
+.option-scanner-page .scanner-score-strip b {
+  font-size: 17px;
+}
+
+.option-scanner-page .scanner-selection-head {
+  font-size: 12px;
+}
+
+.option-scanner-page .scanner-selected-contract strong {
+  font-size: 16px;
+}
+
+.option-scanner-page .scanner-selected-contract span {
+  font-size: 13px;
+}
+
+.option-scanner-page .scanner-evidence-grid > div > span,
+.option-scanner-page .scanner-missing > span {
+  font-size: 12px;
+}
+
+.option-scanner-page .scanner-signals li {
+  font-size: 13px;
+}
+
+.option-scanner-page .scanner-empty {
+  font-size: 13px;
+}
+
+.option-scanner-page .scanner-contract-details summary {
+  font-size: 13px;
+  color: var(--steel);
+}
+
+.option-scanner-page .scanner-contract-table {
+  font-size: 14px;
+  min-width: 1720px;
+}
+
+.option-scanner-page .scanner-contract-table th {
+  font-size: 13px;
+  padding: 10px;
+  color: var(--muted);
+  letter-spacing: 0.04em;
+}
+
+.option-scanner-page .scanner-contract-table td {
+  font-size: 14px;
+  padding: 9px 10px;
+  line-height: 1.45;
+}
+
+.option-scanner-page .scanner-contract-table td small {
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.option-scanner-page .scanner-state {
+  font-size: 12px;
+}
+
+.option-scanner-page .scanner-calculated-at {
+  font-size: 12px;
+}
+
+.option-scanner-page .scanner-table-scroll {
+  max-height: 420px;
+}
+
+.option-scanner-page .scanner-pcr-row > div > small {
+  font-size: 12px;
+}
+
+/* Indicator values and their status labels */
+
+.option-scanner-page .scanner-indicator-block > b {
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.option-scanner-page .scanner-indicator-block span,
+.option-scanner-page .scanner-data-metric > small {
+  font-size: 12px;
+}
+
+.option-scanner-page .scanner-indicator-block strong,
+.option-scanner-page .scanner-data-metric > strong {
+  font-size: 14px;
+}
+
+.option-scanner-page .scanner-data-metric > em {
+  font-size: 12px;
+  white-space: normal;
+  overflow: visible;
+  text-overflow: clip;
+  line-height: 1.35;
+}
+
+.option-scanner-page .scanner-nifty-layer header b {
+  font-size: 13px;
+}
+
+.option-scanner-page .scanner-nifty-layer header span,
+.option-scanner-page .scanner-nifty-layer > small,
+.option-scanner-page .scanner-nifty-layer > div span {
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.option-scanner-page .scanner-nifty-layer > div b {
+  font-size: 13px;
+}
+
+.option-scanner-page .scanner-nifty-layer .scanner-data-metric > small {
+  font-size: 12px;
+}
+
+.option-scanner-page .scanner-nifty-layer .scanner-data-metric > strong {
+  font-size: 14px;
+}
+
+.option-scanner-page .scanner-nifty-layer .scanner-data-metric > em {
+  font-size: 12px;
+  white-space: normal;
+  overflow: visible;
+  text-overflow: clip;
+}
+
+.option-scanner-page .scanner-general-blockers,
+.option-scanner-page .scanner-general-blockers li {
+  font-size: 12px;
+}
+
+.option-scanner-page .scanner-performance-grid > span,
+.option-scanner-page .scanner-performance-grid > span small {
+  font-size: 12px;
+}
+
+.option-scanner-page .scanner-performance-grid > span b {
+  font-size: 13px;
+}
+
+.option-scanner-page .scanner-performance-error {
+  font-size: 12px;
+}
+
+.option-scanner-page .scanner-data-details > summary,
+.option-scanner-page .scanner-model-details > summary {
+  font-size: 13px;
+}
+
+/* Narrow desktops: give indicator labels three columns so a full status such
+   as "PENDING" does not collide with its neighbour. */
+
+@media (max-width: 1500px) {
+  .option-scanner-page .scanner-indicator-block > div,
+  .option-scanner-page .scanner-nifty-layer > div {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+
+@media (min-width: 1501px) {
+  .option-scanner-page .scanner-indicator-block > div {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+  }
+}
+
+/* Prices and quantities always use equal-width digits. */
+
+.scanner-contract-table,
+.scanner-score-strip,
+.scanner-data-metric,
+.scanner-nifty-layer,
+.scanner-pcr-row,
+.scanner-selected-contract,
+.scanner-feed-strip {
+  font-variant-numeric: tabular-nums;
+}
+
+/* --------------------------------------------------------------------------
+   MARKET SURVEILLANCE
+   -------------------------------------------------------------------------- */
+
+.chain-row {
+  font-size: 13px;
+  padding: 6px 8px;
+}
+
+.chain-head {
+  font-size: 12px;
+}
+
+.chain-strike {
+  font-size: 14px;
+}
+
+.candle-row {
+  font-size: 12px;
+  padding: 4px 5px;
+}
+
+.candle-row span:first-child {
+  font-size: 12px;
+}
+
+.market-tab {
+  font-size: 13px;
+  padding: 6px 9px;
+}
+
+.market-price span {
+  font-size: 12px;
+}
+
+.market-empty p {
+  font-size: 14px;
+}
+
+.market-empty span {
+  font-size: 12px;
+}
+
+.market-price strong {
+  font-size: 28px;
+}
+
+/* --------------------------------------------------------------------------
+   Short laptops (1366×768): keep the larger type but tighten chrome so the
+   scanner and decks stay visible without clipped rows.
+   -------------------------------------------------------------------------- */
+
+@media (max-height: 800px) and (min-width: 1181px) {
+  .option-scanner-page {
+    gap: 8px;
+  }
+
+  .option-scanner-page .scanner-decision-mark {
+    min-height: 76px;
+  }
+
+  .option-scanner-page .scanner-nifty-layer > div {
+    gap: 6px 10px;
+  }
+
+  .console {
+    grid-template-rows: 84px minmax(0, 1fr) 58px;
+  }
+}

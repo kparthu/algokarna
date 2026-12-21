@@ -1,0 +1,1 @@
+C:/Program Files/PostgreSQL/18/bin/postgres.exe "-D" "D:/PERN/AlgoKarna/.pgdata_dual_audit_test" "-p" "5544" "-h" "127.0.0.1"

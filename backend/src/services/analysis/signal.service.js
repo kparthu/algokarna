@@ -1,0 +1,100 @@
+// Deterministic signal engine. Separates market direction, CE condition, PE condition,
+// market regime, entry eligibility and final decision. Every NO_TRADE has a measurable reason.
+
+export function conditionFromOption(analysis, side, niftyDirection) {
+  if (!analysis) return { label: 'INSUFFICIENT_DATA', reasons: [`${side} contract data is unavailable.`] };
+  const score = analysis.option_technical_score;
+  const reasons = [];
+  if (analysis.status !== 'READY') {
+    reasons.push(...analysis.blockers);
+    return { label: analysis.status === 'INSUFFICIENT_DATA' ? 'INSUFFICIENT_DATA' : 'DATA_BLOCKED', reasons };
+  }
+  const sideExpectation = side === 'CE' ? 'bullish' : 'bearish';
+  const opposite = (side === 'CE' && niftyDirection === 'bearish') || (side === 'PE' && niftyDirection === 'bullish');
+  if (opposite) {
+    reasons.push(`${side} conflicts with NIFTY direction (${niftyDirection}).`);
+  }
+  if (analysis.option_momentum_pct != null && analysis.option_momentum_pct <= 0) {
+    reasons.push(`${side} premium momentum is not positive (${analysis.option_momentum_pct.toFixed(2)}%).`);
+  }
+  if (analysis.signal_relationship && /PREMIUM DIVERGENCE|NOT ALIGNED/.test(analysis.signal_relationship)) {
+    reasons.push(analysis.signal_relationship);
+  }
+  const minScore = niftyDirection === 'neutral' ? 60 : 55;
+  if (score == null || score < minScore) {
+    reasons.push(`${side} option technical score ${score ?? '—'} is below the ${minScore} confirmation threshold.`);
+  }
+  if (analysis.affordability?.status !== 'PASS') {
+    reasons.push(`${side} contract is not affordable: ${analysis.affordability?.reason ?? 'affordability unavailable'}`);
+  }
+  if (analysis.spread_pct == null) reasons.push(`${side} bid-ask spread is unavailable.`);
+  const eligible = reasons.length === 0;
+  let label = 'WEAK';
+  if (eligible && score >= 75) label = 'STRONG';
+  else if (eligible) label = 'FAVOURABLE';
+  else if (score >= 55 && analysis.status === 'READY') label = 'NEUTRAL';
+  else if (analysis.status === 'INSUFFICIENT_DATA') label = 'INSUFFICIENT_DATA';
+  return { label, eligible, score, side_expectation: sideExpectation, reasons };
+}
+
+export function generateSignal({ niftyAnalysis, ceAnalysis, peAnalysis, expiry, now = new Date() }) {
+  const niftyDirection = niftyAnalysis?.direction ?? 'neutral';
+  const ceCondition = conditionFromOption(ceAnalysis, 'CE', niftyDirection);
+  const peCondition = conditionFromOption(peAnalysis, 'PE', niftyDirection);
+  const reasons = [];
+
+  if (!niftyAnalysis || niftyAnalysis.status === 'INSUFFICIENT_DATA') {
+    reasons.push(...(niftyAnalysis?.reasons ?? ['NIFTY analysis is unavailable.']));
+  }
+  if (niftyAnalysis?.output === 'CONFLICTING_DATA') {
+    reasons.push('Market indicator families conflict; wait for a clearer read.');
+  }
+
+  const ceEligible = ceCondition.eligible === true;
+  const peEligible = peCondition.eligible === true;
+  const tieCondition = ceEligible && peEligible;
+  let chosenSide = null;
+  if (ceEligible && peEligible) {
+    const ceScore = ceAnalysis?.option_technical_score ?? 0;
+    const peScore = peAnalysis?.option_technical_score ?? 0;
+    chosenSide = ceScore >= peScore ? 'CE' : 'PE';
+  } else if (ceEligible) chosenSide = 'CE';
+  else if (peEligible) chosenSide = 'PE';
+
+  let finalDecision = 'NO_TRADE';
+  let entryEligibility = 'BLOCKED';
+  let confidence = null;
+  if (chosenSide) {
+    finalDecision = chosenSide === 'CE' ? 'BUY_CE' : 'BUY_PE';
+    entryEligibility = 'ELIGIBLE';
+    const analysis = chosenSide === 'CE' ? ceAnalysis : peAnalysis;
+    confidence = analysis?.option_technical_score ?? null;
+    reasons.push(`${chosenSide} option contract passed candle, freshness, liquidity, affordability and technical checks.`);
+    if (tieCondition) {
+      reasons.push(`Both sides passed; ${chosenSide} has the higher option technical score.`);
+    }
+  } else {
+    if (ceCondition.reasons?.length) reasons.push(`CE blocked: ${ceCondition.reasons[0]}`);
+    if (peCondition.reasons?.length) reasons.push(`PE blocked: ${peCondition.reasons[0]}`);
+    if (!reasons.length) reasons.push('No option contract passed the entry confirmation rules.');
+  }
+
+  return {
+    ts: new Date(now).toISOString(),
+    expiry: expiry ?? null,
+    market_direction: niftyAnalysis?.output ?? 'INSUFFICIENT_DATA',
+    nifty_direction: niftyDirection,
+    ce_condition: ceCondition.label,
+    pe_condition: peCondition.label,
+    ce_detail: ceCondition,
+    pe_detail: peCondition,
+    regime: niftyAnalysis?.regime ?? 'UNCLEAR',
+    volatility: niftyAnalysis?.volatility ?? 'UNKNOWN',
+    entry_eligibility: entryEligibility,
+    final_decision: finalDecision,
+    selected_side: chosenSide,
+    confidence,
+    confidence_kind: 'OPTION TECHNICAL SCORE · NOT A WIN PROBABILITY',
+    reasons,
+  };
+}

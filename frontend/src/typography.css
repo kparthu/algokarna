@@ -1,0 +1,1681 @@
+/* ==========================================================================
+   K.A.R.N.A. — GLOBAL TYPOGRAPHY SYSTEM
+   One readable scale for the access gate, command shell and every deck.
+   Loaded after styles.css so these values form the single typographic source
+   of truth while preserving the existing Helicarrier composition.
+   ========================================================================== */
+
+:root {
+  --font-xs: 13px;
+  --font-sm: 14px;
+  --font-base: 16px;
+  --font-md: 17px;
+  --font-lg: 20px;
+  --font-xl: 24px;
+  --font-2xl: 30px;
+  --font-3xl: 34px;
+  --lh-body: 1.55;
+  --lh-tight: 1.2;
+}
+
+body {
+  font-size: var(--font-base);
+  line-height: var(--lh-body);
+}
+
+p {
+  line-height: var(--lh-body);
+}
+
+/* --------------------------------------------------------------------------
+   ACCESS GATE
+   -------------------------------------------------------------------------- */
+
+.gate-badge {
+  width: 88px;
+  height: 88px;
+}
+
+.gate-id-copy h1 {
+  font-size: 17px;
+  letter-spacing: 0.26em;
+}
+
+.gate-day {
+  font-size: clamp(68px, 6vw, 94px);
+}
+
+.gate-month {
+  font-size: 17px;
+  letter-spacing: 0.22em;
+}
+
+.gate-weekday {
+  font-size: var(--font-xs);
+  letter-spacing: 0.26em;
+}
+
+.gate-emblem {
+  width: min(clamp(320px, 37vw, 620px), 52vh);
+  top: 40%;
+}
+
+.gate-main {
+  width: clamp(600px, 55vw, 860px);
+  bottom: 9%;
+}
+
+.gate-panel-inner {
+  padding: 24px 28px 0;
+}
+
+.gate-panel-head {
+  margin-bottom: 18px;
+  gap: 20px;
+}
+
+.gate-panel-head h2 {
+  font-size: 22px;
+  letter-spacing: 0.12em;
+}
+
+.gate-panel-head .mono {
+  font-size: var(--font-xs);
+  letter-spacing: 0.12em;
+}
+
+.gate-input {
+  height: 58px;
+  padding: 0 16px;
+  gap: 12px;
+}
+
+.gate-input-mark {
+  font-size: 16px;
+}
+
+.gate-input input {
+  font-size: 18px;
+  letter-spacing: 0.35em;
+}
+
+.gate-code-mask {
+  font-size: 18px;
+  letter-spacing: 0.35em;
+}
+
+.gate-input-hint {
+  font-size: var(--font-xs);
+  letter-spacing: 0.12em;
+}
+
+.gate-go {
+  width: 78px;
+  height: 58px;
+  font-size: 17px;
+  letter-spacing: 0.16em;
+}
+
+.gate-error {
+  font-size: var(--font-sm);
+  line-height: 1.5;
+  letter-spacing: 0.02em;
+}
+
+.gate-panel-foot {
+  font-size: var(--font-xs);
+  letter-spacing: 0.08em;
+  gap: 14px;
+  margin-top: 18px;
+  padding: 12px 0 15px;
+}
+
+.gate-foot {
+  font-size: var(--font-xs);
+  letter-spacing: 0.08em;
+}
+
+/* --------------------------------------------------------------------------
+   COMMAND SHELL CHROME
+   -------------------------------------------------------------------------- */
+
+.console {
+  grid-template-columns: 22px 252px minmax(0, 1fr) 252px;
+  grid-template-rows: 84px minmax(0, 1fr) 64px;
+  gap: 8px 12px;
+  padding: 8px 16px 0 20px;
+}
+
+.os-badge {
+  width: 84px;
+  height: 84px;
+}
+
+.os-id-copy {
+  height: 84px;
+  max-width: 266px;
+  padding: 10px 14px;
+}
+
+.os-name {
+  font-size: 18px;
+  letter-spacing: 0.14em;
+}
+
+.os-ver {
+  font-size: var(--font-xs);
+}
+
+.os-sub {
+  font-size: var(--font-sm);
+  letter-spacing: 0.16em;
+  margin-top: 2px;
+}
+
+.os-meta {
+  font-size: var(--font-xs);
+  letter-spacing: 0;
+  gap: 6px;
+  margin-top: 5px;
+  white-space: nowrap;
+}
+
+.os-bars {
+  margin-top: 6px;
+}
+
+/* Launcher buttons use sprite dimensions from styles.css; typography overrides removed to preserve sprite aspect ratio. */
+
+
+.date-cluster {
+  gap: 10px;
+  padding-top: 4px;
+}
+
+.week-initials span {
+  font-size: var(--font-xs);
+  letter-spacing: 0.04em;
+}
+
+.week-days span {
+  font-size: var(--font-xs);
+  padding: 2px 0;
+}
+
+.date-day {
+  font-size: 72px;
+}
+
+.date-month {
+  font-size: 17px;
+  letter-spacing: 0.22em;
+}
+
+.date-weekday {
+  font-size: var(--font-xs);
+  letter-spacing: 0.18em;
+}
+
+.core-head {
+  font-size: 17px;
+  letter-spacing: 0.14em;
+  padding: 9px 12px;
+}
+
+.core-head .mono {
+  font-size: var(--font-xs);
+  letter-spacing: 0.08em;
+}
+
+.core-body {
+  gap: 9px;
+  padding: 10px 11px 8px;
+}
+
+.radar {
+  width: 58px;
+  height: 58px;
+}
+
+.core-panel .core-row {
+  padding: 5px 0;
+  font-size: var(--font-sm);
+  gap: 8px;
+}
+
+.core-name {
+  font-size: var(--font-sm);
+}
+
+.core-state {
+  font-size: var(--font-xs);
+  letter-spacing: 0.02em;
+}
+
+.core-foot {
+  font-size: var(--font-xs);
+  padding: 6px 11px 7px;
+  letter-spacing: 0.04em;
+}
+
+.quick-stack {
+  gap: 6px;
+}
+
+.quick-link {
+  min-height: 44px;
+  gap: 9px;
+  padding: 0 30px 0 10px;
+}
+
+.quick-index {
+  width: 28px;
+  height: 28px;
+  font-size: var(--font-xs);
+}
+
+.quick-label {
+  font-size: 16px;
+  letter-spacing: 0.02em;
+}
+
+.quick-code {
+  font-size: var(--font-xs);
+  letter-spacing: 0.03em;
+  line-height: 1.35;
+}
+
+.quick-state {
+  font-size: var(--font-xs);
+  letter-spacing: 0.02em;
+}
+
+.meter-rail {
+  gap: 4px;
+  padding: 14px 3px 8px;
+}
+
+.meter-col {
+  width: 28px;
+}
+
+.meter-track {
+  width: 24px;
+}
+
+.meter-name {
+  font-size: var(--font-xs);
+  letter-spacing: 0.02em;
+}
+
+.meter-tick {
+  font-size: var(--font-xs);
+  letter-spacing: -0.02em;
+}
+
+.meter-value {
+  font-size: var(--font-xs);
+}
+
+.stage-content {
+  padding: 10px 18px 10px;
+}
+
+.stage-code {
+  font-size: var(--font-xs);
+}
+
+
+
+.cmd-bar {
+  gap: 14px;
+  padding: 0 5px;
+}
+
+.angle-btn {
+  height: 38px;
+  padding: 0 16px;
+  font-family: var(--cond);
+  font-size: 15px;
+  letter-spacing: 0.08em;
+}
+
+.cmd-chip {
+  font-size: var(--font-xs);
+  letter-spacing: 0.06em;
+  padding: 5px 9px;
+}
+
+.cmd-status {
+  font-size: var(--font-xs);
+  letter-spacing: 0.02em;
+}
+
+.cmd-status b {
+  margin-left: 5px;
+}
+
+.cmd-metric em {
+  font-size: var(--font-xs);
+  letter-spacing: 0.08em;
+}
+
+.cmd-metric b {
+  font-size: var(--font-sm);
+}
+
+.cmd-refresh {
+  width: 34px;
+  height: 34px;
+  font-size: 18px;
+}
+
+/* --------------------------------------------------------------------------
+   MODULE INDEX
+   -------------------------------------------------------------------------- */
+
+.module-sheet {
+  width: min(1040px, 94vw);
+  max-height: 92vh;
+  padding: 24px 28px 16px;
+}
+
+.module-sheet-head .mono {
+  font-size: var(--font-xs);
+  letter-spacing: 0.14em;
+}
+
+.module-sheet-head h2 {
+  font-size: var(--font-2xl);
+  letter-spacing: 0.22em;
+  margin-top: 4px;
+}
+
+.sheet-close {
+  width: 38px;
+  height: 38px;
+  font-size: 24px;
+}
+
+.module-group h3 {
+  font-size: var(--font-sm);
+  letter-spacing: 0.12em;
+  margin-bottom: 9px;
+}
+
+.module-cards {
+  gap: 6px;
+}
+
+.module-card {
+  gap: 12px;
+  padding: 11px 12px;
+}
+
+.module-code {
+  font-size: var(--font-xs);
+  width: 48px;
+}
+
+.module-label {
+  font-size: 16px;
+  letter-spacing: 0.02em;
+}
+
+.module-state {
+  font-size: var(--font-xs);
+  letter-spacing: 0.02em;
+}
+
+.module-sheet-foot {
+  font-size: var(--font-xs);
+  letter-spacing: 0.06em;
+  padding-top: 11px;
+}
+
+/* --------------------------------------------------------------------------
+   SHARED PAGE TYPOGRAPHY
+   -------------------------------------------------------------------------- */
+
+.page-head {
+  gap: 20px;
+  padding-bottom: 10px;
+}
+
+.page-eyebrow {
+  font-size: var(--font-xs);
+  letter-spacing: 0.14em;
+  margin-bottom: 4px;
+}
+
+.page-title,
+.dash-title {
+  font-family: var(--cond);
+  font-weight: 400;
+  font-size: clamp(28px, 2.2vw, 34px);
+  letter-spacing: 0.14em;
+  line-height: 1.15;
+}
+
+.page-sub {
+  font-size: 15px;
+  line-height: 1.45;
+  margin-top: 4px;
+  max-width: 760px;
+}
+
+.page-actions {
+  gap: 10px;
+}
+
+.plate-head {
+  gap: 10px;
+  padding: 9px 14px;
+}
+
+.plate-title {
+  font-size: 17px;
+  letter-spacing: 0.1em;
+}
+
+.plate-code {
+  font-size: var(--font-xs);
+  letter-spacing: 0.04em;
+}
+
+.plate-body {
+  padding: 12px 14px;
+  gap: 10px;
+}
+
+.plate-note {
+  font-size: 15px;
+  line-height: 1.55;
+}
+
+.plate-line {
+  font-size: var(--font-xs);
+  gap: 10px;
+  padding-top: 8px;
+}
+
+.plate-actions {
+  gap: 9px;
+  padding-top: 12px;
+}
+
+.state-tag {
+  font-size: var(--font-xs);
+  letter-spacing: 0.03em;
+  padding: 3px 6px;
+  gap: 5px;
+}
+
+.tag-dot {
+  width: 5px;
+  height: 5px;
+}
+
+.ghost-btn {
+  height: 36px;
+  padding: 0 16px;
+  font-family: var(--cond);
+  font-size: 15px;
+  letter-spacing: 0.06em;
+}
+
+.readout {
+  gap: 2px;
+}
+
+.readout-label {
+  font-size: var(--font-xs);
+  letter-spacing: 0.06em;
+}
+
+.readout-value {
+  font-size: 30px;
+  line-height: 1.1;
+}
+
+.readout-sub {
+  font-size: var(--font-xs);
+  letter-spacing: 0.02em;
+  margin-top: 3px;
+}
+
+.matrix-row {
+  gap: 10px;
+  padding: 5px 0;
+}
+
+.matrix-row dt {
+  font-size: var(--font-sm);
+  line-height: 1.4;
+}
+
+.matrix-row dd {
+  font-size: var(--font-sm);
+  line-height: 1.4;
+}
+
+.inline-alert {
+  font-size: var(--font-sm);
+  letter-spacing: 0.02em;
+  padding: 9px 12px;
+  line-height: 1.5;
+}
+
+.page-state {
+  font-size: var(--font-sm);
+  letter-spacing: 0.08em;
+}
+
+/* --------------------------------------------------------------------------
+   COMMAND DECK
+   -------------------------------------------------------------------------- */
+
+.dash-head {
+  padding-bottom: 10px;
+  gap: 18px;
+}
+
+.dash-head-right {
+  gap: 10px;
+}
+
+.dash-head-right > .mono {
+  font-size: var(--font-xs);
+  letter-spacing: 0.04em;
+}
+
+.dash-body {
+  grid-template-columns: minmax(180px, 200px) minmax(90px, 1fr) minmax(180px, 200px);
+  gap: 12px;
+  padding: 12px 0 4px;
+}
+
+.dash-emblem {
+  width: min(39%, 268px);
+}
+
+@media (min-width: 1600px) {
+  .dash-emblem {
+    width: min(43%, 420px);
+  }
+
+  .dash-body {
+    align-items: stretch;
+  }
+
+  .dash-side {
+    justify-content: space-between;
+  }
+}
+
+.dash-side {
+  gap: 10px;
+}
+
+.dash-plate .plate-head {
+  padding: 9px 12px;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.dash-plate .plate-code {
+  display: none;
+}
+
+.dash-risk .plate-code {
+  display: inline;
+  border-left: 1px solid rgba(150, 172, 179, 0.24);
+  padding-left: 5px;
+}
+
+.dash-risk .plate-head {
+  gap: 4px;
+}
+
+.dash-plate .plate-title {
+  font-size: 17px;
+}
+
+.dash-plate .plate-body {
+  padding: 9px 12px 10px;
+  gap: 7px;
+}
+
+.dash-plate .matrix-row {
+  padding: 2.5px 0;
+  line-height: 1.35;
+}
+
+.dash-plate .matrix-row dt,
+.dash-plate .matrix-row dd {
+  line-height: 1.35;
+}
+
+.dash-quote {
+  gap: 10px;
+}
+
+.dash-quote strong {
+  font-size: 34px;
+}
+
+.dash-quote .mono {
+  font-size: var(--font-xs);
+  letter-spacing: 0.02em;
+}
+
+.signal-bars {
+  display: none;
+}
+
+.dash-posture strong {
+  font-size: 30px;
+}
+
+.dash-posture span {
+  font-size: var(--font-xs);
+  line-height: 1.4;
+}
+
+.dash-stamp {
+  gap: 3px;
+  padding: 9px 18px 10px;
+}
+
+.dash-stamp .mono {
+  font-size: var(--font-xs);
+  letter-spacing: 0.1em;
+}
+
+.dash-stamp strong {
+  font-size: 22px;
+  letter-spacing: 0.14em;
+}
+
+.dash-stamp small {
+  font-size: var(--font-xs);
+  letter-spacing: 0.02em;
+}
+
+.dash-ticker {
+  gap: 12px;
+  min-height: 40px;
+  padding-top: 8px;
+  margin-top: 6px;
+}
+
+.ticker-label {
+  font-size: var(--font-xs);
+  letter-spacing: 0.1em;
+}
+
+.ticker-track {
+  gap: 18px;
+}
+
+.ticker-item {
+  font-size: var(--font-sm);
+  gap: 7px;
+}
+
+.ticker-item em {
+  font-size: var(--font-xs);
+}
+
+.ticker-item b {
+  font-size: var(--font-xs);
+}
+
+.ticker-item:nth-child(n + 2) {
+  display: none;
+}
+
+.ticker-empty {
+  font-size: var(--font-sm);
+  letter-spacing: 0.02em;
+}
+
+/* --------------------------------------------------------------------------
+   DIAGNOSTICS
+   -------------------------------------------------------------------------- */
+
+.health-layout {
+  grid-template-columns: minmax(0, 1fr);
+  gap: 14px;
+}
+
+.probe-row {
+  grid-template-columns: minmax(0, 1.05fr) 132px minmax(0, 1.35fr) 54px;
+  gap: 12px;
+  padding: 9px 0;
+  font-size: var(--font-sm);
+  line-height: 1.45;
+}
+
+.probe-head {
+  font-size: var(--font-sm);
+  letter-spacing: 0.06em;
+  padding-bottom: 7px;
+}
+
+.probe-name {
+  font-size: var(--font-sm);
+}
+
+.probe-detail {
+  font-size: var(--font-sm);
+  line-height: 1.45;
+}
+
+.probe-lat {
+  font-size: var(--font-xs);
+}
+
+.probe-empty {
+  font-size: var(--font-sm);
+  letter-spacing: 0.04em;
+  padding: 18px 0;
+}
+
+.guard-banner {
+  font-size: 15px;
+  line-height: 1.55;
+  padding: 10px 12px;
+}
+
+.guard-banner .mono {
+  font-size: var(--font-sm);
+  letter-spacing: 0.04em;
+  margin-bottom: 4px;
+}
+
+.guard-list li {
+  font-size: 15px;
+  padding: 7px 0;
+}
+
+.guard-state {
+  font-size: var(--font-xs);
+  letter-spacing: 0.02em;
+}
+
+.scope-panel .plate-body {
+  padding: 16px;
+}
+
+.scope-grid {
+  gap: 28px;
+}
+
+.scope-col h3 {
+  font-size: 16px;
+  font-family: var(--cond);
+  letter-spacing: 0.1em;
+  margin-bottom: 9px;
+}
+
+.scope-col li {
+  font-size: 15px;
+  line-height: 1.55;
+  padding: 4px 0 4px 14px;
+}
+
+.scope-col li::before {
+  top: 14px;
+}
+
+/* --------------------------------------------------------------------------
+   SETTINGS
+   -------------------------------------------------------------------------- */
+
+.settings-grid {
+  grid-template-columns: minmax(0, 1fr);
+  gap: 14px;
+}
+
+.settings-notes {
+  gap: 8px;
+}
+
+.settings-notes li {
+  font-size: 15px;
+  line-height: 1.55;
+  padding-left: 14px;
+}
+
+.settings-notes li::before {
+  top: 9px;
+  width: 5px;
+  height: 5px;
+}
+
+/* --------------------------------------------------------------------------
+   QUEUED MODULES
+   -------------------------------------------------------------------------- */
+
+.pending-layout {
+  grid-template-columns: 190px minmax(0, 1fr);
+  gap: 26px;
+}
+
+.pending-symbol .mono {
+  font-size: var(--font-xs);
+  letter-spacing: 0.08em;
+  top: 11px;
+  left: 12px;
+}
+
+.pending-copy h2 {
+  font-size: 22px;
+  letter-spacing: 0.1em;
+  margin-bottom: 10px;
+}
+
+.pending-copy p {
+  font-size: 15px;
+  line-height: 1.6;
+}
+
+.pending-cap-list {
+  margin-top: 16px;
+  gap: 7px;
+}
+
+.pending-cap-list li {
+  font-size: 15px;
+  line-height: 1.5;
+  gap: 10px;
+  padding: 3px 0;
+}
+
+.cap-mark {
+  font-size: var(--font-sm);
+}
+
+.pending-foot {
+  font-size: var(--font-xs);
+  letter-spacing: 0.03em;
+  padding-top: 11px;
+  margin-top: 18px;
+}
+
+/* ==========================================================================
+   RESPONSIVE — type stays readable at every supported size
+   ========================================================================== */
+
+@media (min-width: 1800px) {
+  .health-layout {
+    grid-template-columns: minmax(0, 1.45fr) minmax(360px, 0.9fr);
+  }
+
+  .settings-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 1500px) {
+  .console {
+    grid-template-columns: 22px 240px minmax(0, 1fr) 260px;
+  }
+
+  .os-badge {
+    width: 80px;
+    height: 80px;
+  }
+
+  .os-id-copy {
+    height: 80px;
+    max-width: 250px;
+  }
+
+  .os-meta span:last-child {
+    display: none;
+  }
+
+  .os-name {
+    font-size: 17px;
+  }
+
+
+  .date-day {
+    font-size: 64px;
+  }
+
+  .quick-state {
+    display: none;
+  }
+
+  .dash-body {
+    grid-template-columns: minmax(178px, 205px) minmax(90px, 1fr) minmax(178px, 205px);
+  }
+
+  .cmd-left .angle-btn:nth-child(3),
+  .cmd-metric:nth-child(4) {
+    display: none;
+  }
+
+  .cmd-center .cmd-status:nth-child(2),
+  .cmd-center .cmd-status:nth-child(4) {
+    display: none;
+  }
+
+}
+
+@media (max-width: 1280px) {
+  .console {
+    grid-template-columns: 22px 232px minmax(0, 1fr) 248px;
+  }
+
+  .os-badge {
+    width: 76px;
+    height: 76px;
+  }
+
+  .os-id-copy {
+    height: 78px;
+    max-width: 240px;
+    padding-right: 12px;
+  }
+
+  .os-name {
+    font-size: 17px;
+    letter-spacing: 0.1em;
+  }
+
+  .os-meta {
+    gap: 6px;
+  }
+
+
+  .date-day {
+    font-size: 60px;
+  }
+
+  .date-cluster {
+    gap: 8px;
+  }
+
+  .core-panel .core-row {
+    padding: 4px 0;
+  }
+
+  .radar {
+    width: 52px;
+    height: 52px;
+  }
+
+  .quick-label {
+    font-size: 15px;
+  }
+
+  .dash-body {
+    grid-template-columns: minmax(170px, 190px) minmax(80px, 1fr) minmax(170px, 190px);
+    gap: 10px;
+  }
+
+  .dash-emblem {
+    width: min(44%, 286px);
+  }
+
+  .dash-plate .plate-title {
+    font-size: 16px;
+  }
+
+  .dash-stamp strong {
+    font-size: 20px;
+  }
+
+  .cmd-right {
+    gap: 10px;
+  }
+
+  .page-title,
+  .dash-title {
+    font-size: 30px;
+  }
+}
+
+@media (max-width: 1180px) {
+  .console {
+    grid-template-columns: minmax(0, 1fr) auto;
+    grid-template-rows: 96px 64px minmax(0, 1fr) 62px;
+    grid-template-areas:
+      "identity date"
+      "launch launch"
+      "stage stage"
+      "cmd cmd";
+    gap: 8px 10px;
+    padding: 10px 12px 0;
+  }
+
+  .dock-left,
+  .meter-rail,
+  .dock-right {
+    display: none;
+  }
+
+  .launcher-nav {
+    padding-top: 0;
+    justify-content: flex-start;
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+
+  .launcher-nav::-webkit-scrollbar {
+    display: none;
+  }
+
+  .stage-content {
+    padding: 16px;
+  }
+
+  .cmd-bar {
+    grid-template-columns: auto auto;
+    gap: 10px;
+  }
+
+  .cmd-center {
+    display: none;
+  }
+
+  .cmd-metric:nth-child(1) {
+    display: none;
+  }
+
+  .page-title,
+  .dash-title {
+    font-size: 30px;
+  }
+}
+
+@media (max-width: 900px) {
+  .gate-main {
+    position: static;
+    transform: none;
+    width: 100%;
+    max-width: 680px;
+    margin: 0 auto;
+  }
+
+  .gate-emblem {
+    position: relative;
+    left: auto;
+    top: auto;
+    transform: none;
+    width: min(64vw, 340px);
+    margin: 10px auto 20px;
+  }
+
+  .gate-badge {
+    width: 70px;
+    height: 70px;
+  }
+
+  .gate-id-copy h1 {
+    font-size: 16px;
+  }
+
+  .gate-foot {
+    font-size: var(--font-xs);
+  }
+
+  .console {
+    grid-template-rows: 88px 58px minmax(0, 1fr) 60px;
+    padding: 8px 10px 0;
+    gap: 6px 10px;
+  }
+
+  .os-badge {
+    width: 68px;
+    height: 68px;
+  }
+
+  .os-id-copy {
+    height: 68px;
+    margin-left: 0;
+    padding-left: 16px;
+    max-width: 320px;
+  }
+
+  .os-name {
+    font-size: 17px;
+  }
+
+  .os-sub {
+    font-size: var(--font-xs);
+  }
+
+  .os-meta {
+    font-size: var(--font-xs);
+    gap: 7px;
+  }
+
+
+  .date-day {
+    font-size: 52px;
+  }
+
+  .date-month {
+    font-size: 15px;
+  }
+
+  .date-weekday {
+    font-size: var(--font-xs);
+  }
+
+  .page-title,
+  .dash-title {
+    font-size: 28px;
+  }
+
+  .page-head {
+    flex-direction: row;
+    align-items: flex-end;
+    gap: 14px;
+  }
+
+  .page-actions {
+    justify-content: flex-end;
+  }
+
+  .dash-head {
+    flex-direction: row;
+    align-items: flex-end;
+    gap: 12px;
+  }
+
+  .dash-head-right {
+    justify-content: flex-end;
+  }
+
+  .angle-btn {
+    height: 34px;
+    padding: 0 12px;
+    font-size: var(--font-sm);
+  }
+
+  .cmd-metric b {
+    font-size: var(--font-sm);
+  }
+
+  .cmd-bar {
+    min-height: 54px;
+  }
+}
+
+@media (max-width: 700px) {
+  .console {
+    grid-template-rows: auto 56px minmax(0, 1fr) auto;
+    padding: 8px 8px 0;
+  }
+
+  .os-badge {
+    width: 56px;
+    height: 56px;
+  }
+
+  .os-id-copy {
+    height: 60px;
+    padding: 6px 14px;
+  }
+
+  .os-name {
+    font-size: 16px;
+  }
+
+  .os-meta {
+    display: none;
+  }
+
+  .date-day {
+    font-size: 46px;
+  }
+
+  .date-month {
+    font-size: var(--font-sm);
+  }
+
+
+  .page-head,
+  .dash-head {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 10px;
+  }
+
+  .page-actions,
+  .dash-head-right {
+    justify-content: flex-start;
+  }
+
+  .page-title,
+  .dash-title {
+    font-size: 26px;
+    letter-spacing: 0.1em;
+  }
+
+  .dash-body {
+    grid-template-columns: 1fr;
+    gap: 10px;
+    align-items: start;
+  }
+
+  .dash-emblem {
+    display: none;
+  }
+
+  .dash-side {
+    gap: 10px;
+  }
+
+  .dash-plate .plate-inner {
+    background: linear-gradient(180deg, rgba(20, 28, 31, 0.94), rgba(8, 13, 15, 0.96));
+    border: 1px solid rgba(150, 172, 179, 0.16);
+  }
+
+  .dash-plate .plate-head {
+    flex-wrap: nowrap;
+  }
+
+  .dash-plate .plate-code {
+    display: inline;
+  }
+
+  .dash-plate .plate-title {
+    font-size: 17px;
+  }
+
+  .dash-center {
+    display: none;
+  }
+
+  .dash-ticker {
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+
+  .ticker-track {
+    order: 3;
+    width: 100%;
+    flex-basis: 100%;
+  }
+
+    .health-layout {
+    gap: 12px;
+  }
+
+  .probe-row {
+    grid-template-columns: minmax(0, 1fr) 124px 54px;
+  }
+
+  .probe-row .probe-detail,
+  .probe-head span:nth-child(3) {
+    display: none;
+  }
+
+  .scope-grid {
+    grid-template-columns: 1fr;
+    gap: 18px;
+  }
+
+  .module-groups {
+    grid-template-columns: 1fr;
+  }
+
+  .pending-layout {
+    grid-template-columns: 1fr;
+    gap: 16px;
+  }
+
+  .pending-symbol {
+    width: 120px;
+  }
+
+  .pending-foot {
+    flex-direction: column;
+    gap: 6px;
+  }
+
+  .module-sheet {
+    padding: 18px 16px 12px;
+  }
+
+  .module-sheet-head h2 {
+    font-size: 26px;
+  }
+
+  .module-overlay {
+    padding: 12px;
+  }
+
+  .plate-title {
+    font-size: 17px;
+  }
+}
+
+@media (max-width: 520px) {
+  .gate {
+    padding: 14px;
+  }
+
+  .gate-badge {
+    width: 58px;
+    height: 58px;
+  }
+
+  .gate-id-copy h1 {
+    font-size: 15px;
+    letter-spacing: 0.16em;
+  }
+
+  .gate-date-main {
+    gap: 8px;
+  }
+
+  .gate-day {
+    font-size: 54px;
+  }
+
+  .gate-month {
+    font-size: var(--font-sm);
+  }
+
+  .gate-weekday {
+    font-size: var(--font-xs);
+  }
+
+  .gate-emblem {
+    width: min(68vw, 270px);
+  }
+
+  .gate-panel-inner {
+    padding: 16px 16px 0;
+  }
+
+  .gate-panel-head {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 4px;
+    margin-bottom: 12px;
+  }
+
+  .gate-panel-head h2 {
+    font-size: 19px;
+    letter-spacing: 0.08em;
+  }
+
+  .gate-panel-head .mono {
+    font-size: var(--font-xs);
+  }
+
+  .gate-input {
+    height: 54px;
+    padding: 0 11px;
+  }
+
+  .gate-input input {
+    font-size: 17px;
+    letter-spacing: 0.25em;
+  }
+
+  .gate-code-mask {
+    font-size: 17px;
+    letter-spacing: 0.25em;
+  }
+
+  .gate-input-hint {
+    display: none;
+  }
+
+  .gate-go {
+    width: 64px;
+    height: 54px;
+    font-size: 16px;
+  }
+
+  .gate-panel-foot {
+    font-size: var(--font-xs);
+    gap: 8px 14px;
+    padding: 10px 0 13px;
+  }
+
+  .gate-foot {
+    font-size: var(--font-xs);
+    letter-spacing: 0.03em;
+  }
+
+  .gate-foot span:last-child {
+    display: none;
+  }
+
+  .console {
+    grid-template-rows: auto 52px minmax(0, 1fr) auto;
+    gap: 6px;
+    padding: 8px 8px 0;
+  }
+
+  .os-badge {
+    width: 50px;
+    height: 50px;
+  }
+
+  .os-id-copy {
+    height: 58px;
+    padding: 6px 12px;
+  }
+
+  .os-name {
+    font-size: 15px;
+    letter-spacing: 0.08em;
+  }
+
+  .os-sub {
+    font-size: var(--font-xs);
+    letter-spacing: 0.08em;
+  }
+
+  .os-ver,
+  .os-meta,
+  .os-bars {
+    display: none;
+  }
+
+  .date-day {
+    font-size: 44px;
+  }
+
+  .date-month {
+    font-size: var(--font-xs);
+  }
+
+  .date-weekday {
+    display: none;
+  }
+
+
+
+  .stage-content {
+    padding: 10px;
+  }
+
+  .page-title,
+  .dash-title {
+    font-size: 24px;
+    letter-spacing: 0.08em;
+  }
+
+  .page-sub {
+    font-size: var(--font-sm);
+  }
+
+  .page-eyebrow {
+    font-size: var(--font-xs);
+  }
+
+  .angle-btn {
+    height: 32px;
+    padding: 0 10px;
+    font-size: var(--font-sm);
+  }
+
+  .cmd-left .angle-btn:nth-child(2) {
+    display: none;
+  }
+
+  .cmd-metric:nth-child(1),
+  .cmd-metric:nth-child(4) {
+    display: none;
+  }
+
+  .cmd-bar {
+    min-height: 54px;
+    gap: 8px;
+  }
+
+  .cmd-right {
+    gap: 12px;
+  }
+
+  .plate-head {
+    padding: 9px 11px;
+  }
+
+  .plate-title {
+    font-size: 16px;
+  }
+
+  .plate-code {
+    font-size: var(--font-xs);
+  }
+
+  .plate-body {
+    padding: 11px 12px;
+  }
+
+  .plate-note {
+    font-size: var(--font-sm);
+  }
+
+  .readout-value {
+    font-size: 28px;
+  }
+
+  .dash-quote strong {
+    font-size: 30px;
+  }
+
+  .dash-plate .plate-title {
+    font-size: 16px;
+  }
+
+  .dash-plate .plate-code {
+    display: none;
+  }
+
+  .matrix-row dt,
+  .matrix-row dd {
+    font-size: var(--font-sm);
+  }
+
+  .probe-row {
+    grid-template-columns: minmax(0, 1fr) 112px 46px;
+    gap: 8px;
+    font-size: var(--font-xs);
+  }
+
+  .probe-head {
+    font-size: var(--font-xs);
+  }
+
+  .probe-name {
+    font-size: var(--font-xs);
+  }
+
+  .probe-lat {
+    font-size: var(--font-xs);
+  }
+
+  .state-tag {
+    font-size: var(--font-xs);
+  }
+
+  .module-sheet-head h2 {
+    font-size: 24px;
+  }
+
+  .module-sheet-foot {
+    flex-direction: column;
+    gap: 4px;
+  }
+
+  .pending-symbol {
+    width: 100px;
+  }
+
+  .pending-symbol strong {
+    font-size: 46px;
+  }
+
+  .pending-copy h2 {
+    font-size: var(--font-lg);
+  }
+
+  .health-layout {
+    gap: 10px;
+  }
+
+  .scope-col li,
+  .guard-list li,
+  .guard-banner,
+  .settings-notes li {
+    font-size: var(--font-sm);
+  }
+}
+
+/* Short laptop screens: keep larger type without clipping the shell. */
+@media (max-height: 820px) and (min-width: 1181px) {
+  .gate-emblem {
+    width: min(34vw, 410px);
+    top: 38%;
+  }
+
+  .gate-main {
+    bottom: 8.5%;
+  }
+
+  .console {
+    grid-template-rows: 98px minmax(0, 1fr) 62px;
+  }
+
+  .os-badge {
+    width: 78px;
+    height: 78px;
+  }
+
+  .os-id-copy {
+    height: 78px;
+  }
+
+
+
+  .core-panel .core-row {
+    padding: 4px 0;
+  }
+
+  .quick-link {
+    min-height: 42px;
+  }
+
+  .stage-content {
+    padding-top: 12px;
+  }
+
+  .dash-ticker {
+    min-height: 40px;
+  }
+}

@@ -1,0 +1,654 @@
+/* Stacked launcher tabs, styled after the supplied beveled-menu reference. */
+.quick-stack {
+  gap: 2px;
+  overflow-y: auto;
+  overflow-x: hidden;
+  scrollbar-width: thin;
+  scrollbar-color: rgba(150, 172, 179, 0.24) transparent;
+  padding: 2px 0 4px;
+}
+
+.quick-link {
+  width: 198px;
+  height: 79.2px;
+  min-height: 79.2px;
+  flex: 0 0 79.2px;
+  /* Scale the 165×66 sprite uniformly; overlap its transparent lower padding. */
+  margin-bottom: -20px;
+  gap: 8px;
+  padding: 5px 14px 6px 17px;
+  background-size: 594px 79.2px;
+  background-repeat: no-repeat;
+  background-position: 0 0;
+  transition: filter 140ms ease, transform 140ms ease;
+}
+
+.quick-link:hover {
+  background-position: -198px 0;
+  filter: brightness(1.08);
+}
+
+.quick-link.active {
+  background-position: -396px 0;
+  /* Active artwork extends about 10px lower than the normal frame. */
+  margin-bottom: -10px;
+}
+
+.quick-link:active {
+  background-position: -396px 0;
+}
+
+.quick-link:focus-visible {
+  outline: 2px solid var(--orange-hi);
+  outline-offset: 2px;
+}
+
+.quick-link::after {
+  display: none;
+}
+
+.quick-link.state-active,
+.quick-link.state-locked {
+  border-left: 0;
+}
+
+.quick-index {
+  width: 29px;
+  height: 32px;
+  flex: 0 0 29px;
+  border: 0;
+  border-radius: 0;
+  display: grid;
+  place-items: center;
+  color: #dce4e5;
+  font-family: "Segoe UI Symbol", "Arial Unicode MS", sans-serif;
+  font-size: 22px;
+  line-height: 1;
+  text-shadow: 0 1px 4px rgba(255, 255, 255, 0.34);
+  transform: translateY(-14px);
+}
+
+.quick-link.active .quick-index {
+  color: #fff0d5;
+}
+
+.quick-copy {
+  justify-content: center;
+  min-height: 58px;
+  transform: translate(-6px, -5px);
+}
+
+.quick-link:hover:not(.active) .quick-copy {
+  margin-top: 19px;
+}
+
+.quick-link.active .quick-copy {
+  margin-top: 20px;
+}
+
+.quick-label {
+  font-family: var(--cond);
+  font-size: 14px;
+  font-weight: 600;
+  line-height: 1.1;
+  letter-spacing: 0.025em;
+  color: #e0e5e6;
+  text-shadow: 0 1px 3px rgba(0, 0, 0, 0.8);
+}
+
+.quick-code,
+.quick-state {
+  display: none;
+}
+
+/* Horizontal launcher tabs use the supplied 3-frame, 324×41 sprite. */
+.launcher-nav {
+  gap: 0;
+  padding-top: 0;
+  padding-left: 0;
+  justify-content: flex-start;
+}
+
+.launcher-btn {
+  width: 135px;
+  min-width: 135px;
+  height: 51.25px;
+  flex: 0 0 135px;
+  margin-right: -20.25px;
+  flex-direction: row;
+  justify-content: flex-start;
+  gap: 5px;
+  padding: 0 15px 0 17.5px;
+  background: url('/sprites/top-menu.png') no-repeat 0 0;
+  background-size: 405px 51.25px;
+  border: 0;
+  overflow: visible;
+  transition: filter 120ms ease;
+}
+
+.launcher-btn:hover {
+  background: url('/sprites/top-menu.png') no-repeat -135px 0;
+  background-size: 405px 51.25px;
+  filter: brightness(1.08);
+}
+
+.launcher-btn.active,
+.launcher-btn:active {
+  background: url('/sprites/top-menu.png') no-repeat -270px 0;
+  background-size: 405px 51.25px;
+}
+
+.launcher-icon {
+  width: 22.5px;
+  height: 22.5px;
+  flex: 0 0 22.5px;
+  font-size: 16.25px;
+  margin-top: 7px;
+  color: #e2e6e6;
+  filter: none;
+  transform: translate(-4px, -10px) scale(0.75);
+}
+
+.launcher-icon svg {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+.launcher-label {
+  width: auto;
+  min-width: 0;
+  flex: 1 1 auto;
+  margin-top: -6px;
+  overflow: hidden;
+  font-size: 10px !important;
+  font-weight: 600;
+  letter-spacing: 0.015em;
+  line-height: 1;
+  text-align: left;
+  text-overflow: ellipsis;
+  transform: translateX(-5px);
+}
+
+.launcher-btn:focus-visible {
+  outline-offset: -3px;
+}
+
+.launcher-more {
+  width: 135px;
+  min-width: 135px;
+  height: 51.25px;
+  flex: 0 0 135px;
+  flex-direction: row;
+  justify-content: flex-start;
+  gap: 5px;
+  margin-left: 0;
+  padding: 0 15px 0 17.5px;
+  border: 0;
+  clip-path: none;
+  background: url('/sprites/top-menu.png') no-repeat 0 0;
+  background-size: 405px 51.25px;
+  color: var(--steel);
+  font-family: var(--cond);
+  font-size: 10px;
+  letter-spacing: 0.015em;
+}
+
+.launcher-more span:first-child {
+  width: 22.5px;
+  height: 22.5px;
+  flex: 0 0 22.5px;
+  display: grid;
+  place-items: center;
+  margin-top: 7px;
+  color: #e2e6e6;
+  font-size: 21.25px;
+  line-height: 1;
+  transform: translate(-4px, -10px) scale(0.75);
+}
+
+.launcher-more span:last-child {
+  font-family: var(--cond);
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.015em;
+  transform: translateX(-5px);
+}
+
+.launcher-more:hover {
+  background: url('/sprites/top-menu.png') no-repeat -135px 0;
+  background-size: 405px 51.25px;
+  color: #fff;
+  filter: brightness(1.08);
+}
+
+.launcher-more:active {
+  background: url('/sprites/top-menu.png') no-repeat -270px 0;
+  background-size: 405px 51.25px;
+}
+
+/* Responsive KARNA frame: corner signal accents removed. */
+.console::before {
+  display: none;
+}
+
+@media (max-width: 600px) {
+  .console::before {
+    display: none;
+  }
+}
+
+@media (max-width: 1500px) {
+  .launcher-btn {
+    width: 135px;
+    min-width: 135px;
+    height: 51.25px;
+    flex-basis: 135px;
+    margin-right: -20.25px;
+    gap: 4px;
+    padding: 0 12px 0 14px;
+    background-size: 405px 51.25px;
+  }
+
+  .launcher-btn:hover {
+    background-position: -135px 0;
+    background-size: 405px 51.25px;
+  }
+
+  .launcher-btn.active,
+  .launcher-btn:active {
+    background-position: -270px 0;
+    background-size: 405px 51.25px;
+  }
+
+  .launcher-icon {
+    width: 18px;
+    height: 18px;
+    flex-basis: 18px;
+    font-size: 13px;
+  }
+
+  .launcher-label {
+    font-size: 8px !important;
+  }
+
+  .launcher-more {
+    width: 135px;
+    min-width: 135px;
+    height: 51.25px;
+    flex-basis: 135px;
+    margin-left: 0;
+    gap: 4px;
+    padding: 0 12px 0 14px;
+    background-size: 405px 51.25px;
+    font-size: 8px;
+  }
+
+  .launcher-more span:first-child {
+    width: 18px;
+    height: 18px;
+    flex-basis: 18px;
+    font-size: 17px;
+  }
+
+  .launcher-more span:last-child {
+    font-size: 8px;
+  }
+
+  .launcher-more:hover {
+    background-position: -135px 0;
+    background-size: 405px 51.25px;
+  }
+
+  .launcher-more:active {
+    background-position: -270px 0;
+    background-size: 405px 51.25px;
+  }
+}
+
+@media (max-width: 1180px) {
+  .launcher-nav {
+    padding-left: 0;
+  }
+}
+
+@media (max-width: 520px) {
+  .console {
+    grid-template-rows: auto 56px minmax(0, 1fr) auto;
+  }
+}
+
+@media (max-width: 1500px) and (min-width: 1181px) {
+  .quick-link {
+    width: 198px;
+    height: 79.2px;
+    min-height: 79.2px;
+    flex-basis: 79.2px;
+  }
+
+}
+
+.os-identity.karna-identity {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  align-self: center;
+  justify-self: start;
+  width: min(100%, 320px);
+  min-width: 0;
+  --logo-size: 84px;
+  --badge-size: 84px;
+}
+
+.os-badge.karna-logo {
+  z-index: 2;
+  flex: 0 0 var(--badge-size);
+  width: var(--badge-size);
+  height: var(--badge-size);
+  border-radius: 50%;
+  overflow: hidden;
+  border-color: rgba(159, 180, 192, 0.66);
+  background: #07151c;
+  box-shadow: 0 0 0 3px rgba(0, 0, 0, 0.35), 0 0 14px rgba(47, 211, 236, 0.12);
+}
+
+.os-badge.karna-logo img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  mix-blend-mode: normal;
+  filter: none;
+}
+
+/* One full-height column with three equal rows and vertical meter bars. */
+.meter-rail {
+  width: 22px;
+  justify-self: center;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: repeat(3, minmax(0, 1fr));
+  gap: 0;
+  height: 100%;
+  min-height: 0;
+  align-self: stretch;
+  margin-bottom: 0;
+  padding: 8px 0;
+}
+
+.meter-col {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: stretch;
+  gap: 4px;
+  width: 100%;
+  min-height: 0;
+}
+
+.meter-col + .meter-col {
+  border-top: 1px solid rgba(150, 172, 179, 0.18);
+}
+
+.meter-name {
+  flex: 0 0 auto;
+  margin: 0;
+  font-size: 6px;
+  letter-spacing: 0.02em;
+  writing-mode: horizontal-tb;
+  transform: none;
+}
+
+.meter-track {
+  position: relative;
+  flex: 1 1 auto;
+  width: 20px;
+  height: auto;
+  min-height: 0;
+  overflow: hidden;
+  background: rgba(150, 172, 179, 0.06);
+  border: 1px solid rgba(150, 172, 179, 0.12);
+  box-shadow: inset 0 0 0 1px rgba(0, 0, 0, 0.26);
+}
+
+.meter-track::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  pointer-events: none;
+  background: repeating-linear-gradient(0deg, transparent 0 calc(10% - 1px), rgba(180, 202, 210, 0.42) calc(10% - 1px) 10%);
+}
+
+.meter-fill {
+  bottom: 1px;
+  left: 1px;
+  right: 1px;
+  z-index: 0;
+  background: linear-gradient(180deg, rgba(247, 148, 29, 0.76), rgba(247, 148, 29, 0.3));
+}
+
+.meter-tick {
+  z-index: 2;
+  right: 1px;
+  font-size: 5px;
+  letter-spacing: -0.04em;
+  text-shadow: 0 1px 2px #070b0c;
+}
+
+.meter-value {
+  flex: 0 0 auto;
+  margin: 0;
+  font-size: 6px;
+  line-height: 1;
+  text-align: center;
+}
+
+/* Use the supplied panel artwork directly; place live content in its blank areas. */
+.core-panel {
+  position: relative;
+  overflow: hidden;
+  width: 100%;
+  height: auto;
+  aspect-ratio: 552 / 694;
+  border: 0;
+  background: transparent;
+  box-shadow: none;
+  clip-path: none;
+}
+
+.core-panel-skin {
+  position: absolute;
+  inset: 0;
+  z-index: 0;
+  display: block;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+}
+
+.core-head {
+  position: absolute;
+  z-index: 1;
+  top: 6.1%;
+  left: 3.6%;
+  width: 92.8%;
+  height: 4.8%;
+  gap: 5px;
+  padding: 0 2%;
+  border: 0;
+  background: transparent;
+  color: #f5f5f2;
+  font-family: var(--cond);
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+}
+
+.core-head .mono {
+  color: rgba(255, 255, 255, 0.78);
+  font-size: 5px;
+  letter-spacing: 0.06em;
+}
+
+.core-head::after {
+  display: none;
+}
+
+.core-body {
+  position: absolute;
+  z-index: 1;
+  top: 13.3%;
+  right: 4%;
+  bottom: 9%;
+  left: 4%;
+  display: block;
+  margin: 0;
+  padding: 8px 7px;
+  overflow: auto;
+  border: 0;
+  background: transparent;
+}
+
+.core-list {
+  display: flex;
+  flex-direction: column;
+  justify-content: space-evenly;
+  height: 100%;
+}
+
+.core-panel .core-row {
+  padding: 5px 2px;
+  border-bottom-color: rgba(190, 198, 201, 0.12);
+  font-size: 8px;
+}
+
+.core-foot {
+  position: absolute;
+  z-index: 1;
+  right: 5%;
+  bottom: 5%;
+  left: 4%;
+  margin: 0;
+  padding: 0 2%;
+  border: 0;
+  background: transparent;
+  color: #9aa2a5;
+  font-size: 5px;
+}
+
+@media (max-width: 1280px) {
+  .core-head {
+    font-size: 9px;
+  }
+
+  .core-panel .core-row {
+    padding: 3px 2px;
+  }
+}
+
+/* K.A.R.N.A. identity: supplied shield tag layered behind editable title text. */
+.os-id-shield {
+  position: relative;
+  z-index: 1;
+  flex: 0 0 auto;
+  height: var(--logo-size);
+  width: calc(var(--logo-size) * 2.2674);
+  margin-left: -20px;
+}
+
+/* Whole asset is rendered; its transparent left/bottom gutters tuck behind
+   the circular badge and header edge without cropping the artwork. */
+.os-id-shield .shield-art {
+  position: absolute;
+  top: calc(var(--logo-size) * -0.0814);
+  left: calc(var(--logo-size) * -0.988);
+  height: calc(var(--logo-size) * 1.3372);
+  width: auto;
+  max-width: none;
+  display: block;
+  object-fit: contain;
+  pointer-events: none;
+  user-select: none;
+}
+
+.os-id-shield .shield-copy {
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  padding: calc(var(--logo-size) * 0.19) 4% 0 15%;
+}
+
+.shield-title {
+  font-family: "Bahnschrift Condensed", "Arial Narrow", var(--cond), sans-serif;
+  font-size: 18px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  line-height: 1.05;
+  color: #e9f0f2;
+  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.75);
+  white-space: nowrap;
+}
+
+.shield-ver {
+  margin-top: 2px;
+  font-family: "Bahnschrift Condensed", "Arial Narrow", var(--cond), sans-serif;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  color: #b9c6cc;
+}
+
+.shield-sub {
+  margin-top: 4px;
+  max-width: 100%;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: #fff;
+  font-family: "Bahnschrift Condensed", "Arial Narrow", var(--cond), sans-serif;
+  font-size: 9px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  line-height: 1;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  margin-left: 20px;
+}
+
+@media (max-width: 1500px) {
+  .os-identity.karna-identity {
+    --logo-size: 76px;
+    --badge-size: 76px;
+  }
+
+  .shield-title {
+    font-size: 17px;
+  }
+}
+
+@media (max-width: 700px) {
+  .os-identity.karna-identity {
+    --logo-size: 64px;
+    --badge-size: 64px;
+    gap: 4px;
+  }
+
+  .shield-title {
+    font-size: 15px;
+  }
+
+  .shield-ver {
+    font-size: 10px;
+  }
+
+  .shield-sub {
+    font-size: 9px;
+    padding: 0;
+  }
+}

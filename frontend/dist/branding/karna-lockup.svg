@@ -1,0 +1,41 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 288" width="900" height="288" role="img" aria-labelledby="karnaLockupTitle karnaLockupDesc">
+  <title id="karnaLockupTitle">K.A.R.N.A. lockup</title>
+  <desc id="karnaLockupDesc">The segmented silver circular emblem beside the K.A.R.N.A. wordmark and cyan rule.</desc>
+  <defs>
+    <path id="kArcTop" d="M48 256 A208 208 0 0 1 464 256" fill="none"/>
+    <path id="kArcBottom" d="M36 256 A220 220 0 0 0 476 256" fill="none"/>
+    <linearGradient id="kWord" x1="336" y1="60" x2="860" y2="170" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#F4FBFF"/><stop offset=".55" stop-color="#BFD4E1"/><stop offset="1" stop-color="#87949C"/>
+    </linearGradient>
+    <linearGradient id="kSteel" x1="140" y1="80" x2="430" y2="440" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#E7F2F8"/><stop offset=".3" stop-color="#9FB5C3"/><stop offset=".52" stop-color="#526975"/><stop offset=".75" stop-color="#A9C0CE"/><stop offset="1" stop-color="#D9E8EF"/>
+    </linearGradient>
+    <radialGradient id="kPlate" cx=".48" cy=".38" r=".78">
+      <stop stop-color="#123847"/><stop offset=".68" stop-color="#08232E"/><stop offset="1" stop-color="#04151D"/>
+    </radialGradient>
+  </defs>
+  <style>
+    .signal-mark { animation: breathe 4s ease-in-out infinite; }
+    @keyframes breathe { 0%, 100% { opacity: .94; } 50% { opacity: 1; } }
+    @media (prefers-reduced-motion: reduce) { .signal-mark { animation: none; } }
+  </style>
+  <g transform="translate(24 16) scale(.5)">
+    <circle cx="256" cy="256" r="253" fill="#041118" stroke="#526A78" stroke-width="2"/>
+    <circle cx="256" cy="256" r="245" fill="none" stroke="#9FB4C3" stroke-width="2"/>
+    <circle cx="256" cy="256" r="237" fill="none" stroke="#7E93A1" stroke-width="4" stroke-dasharray="2 10"/>
+    <text font-family="'Bahnschrift Condensed', 'Arial Narrow', sans-serif" font-size="16" font-weight="600" letter-spacing="2.1" fill="#C7D5DD"><textPath href="#kArcTop" startOffset="50%" text-anchor="middle">KINETIC ALGORITHMIC RESEARCH</textPath></text>
+    <text font-family="'Bahnschrift Condensed', 'Arial Narrow', sans-serif" font-size="16" font-weight="600" letter-spacing="2.1" fill="#C7D5DD"><textPath href="#kArcBottom" startOffset="50%" text-anchor="middle" textLength="230" lengthAdjust="spacing">NEURAL AGENT</textPath></text>
+    <circle cx="256" cy="256" r="194" fill="url(#kPlate)" stroke="#637C89" stroke-width="2"/>
+    <g class="signal-mark" transform="translate(256 256) scale(.88) translate(-256 -256)" fill="url(#kSteel)">
+      <path d="M215 53.2h36v405h-36z"/><path d="M143 84l37 31v290l-37 31z"/><path d="M74 195l36-33v200l-36-31z"/>
+      <path d="M285 60l36 10v50l40-33 30 22-76 63h-30z"/>
+      <path d="M215 201h110l90-71 22 27-98 80H215z"/><path d="M369 258l73-60 23 27-41 33 41 32-23 29z"/>
+      <path d="M215 280h122l100 76-22 29-97-69h-67v145h-36z"/>
+      <path d="M285 350l30-1 76 62-30 24-40-34v51l-36 11z"/>
+    </g>
+  </g>
+  <text x="336" y="146" font-family="'Bahnschrift', 'Arial Narrow', sans-serif" font-size="94" font-weight="700" letter-spacing="6" fill="url(#kWord)">K.A.R.N.A.</text>
+  <text x="338" y="196" font-family="'Bahnschrift Condensed', 'Arial Narrow', sans-serif" font-size="17" font-weight="600" letter-spacing="3.2" fill="#A7B5BD">KINETIC ALGORITHMIC RESEARCH &amp; NEURAL AGENT</text>
+  <rect x="338" y="212" width="236" height="5" rx="2.5" fill="#59DDF2"/>
+  <text x="338" y="246" font-family="'Bahnschrift Condensed', 'Arial Narrow', sans-serif" font-size="12" font-weight="600" letter-spacing="3.2" fill="#71818A">LOCAL-FIRST NIFTY OPTIONS INTELLIGENCE</text>
+</svg>
