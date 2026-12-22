@@ -93,7 +93,8 @@ Extra preserved pages: Contracts (`/contracts`) and Paper Ledger (`/ledger`).
 - Deterministic signals and risk rules; the local Ollama model only explains
   stored engine data and never creates prices, signals or orders.
 - Capital-based strike selection uses the live lot size, charges, spread and
-  affordability; at most one trade per day and no entry before 10:00 IST.
+  affordability; up to two trades per day, re-entry allowed within the daily
+  cap, and no entry before 10:00 IST.
 - PAPER is the default mode. Live needs `KARNA_LIVE_TRADING_ENABLED=true`, an
   operator arming phrase and broker fill verification.
 

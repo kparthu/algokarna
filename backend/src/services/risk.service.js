@@ -1,6 +1,6 @@
 import { config } from '../config.js';
 import { one, query, many } from '../db.js';
-import { todayIst, canEnterNewTrade, istParts } from '../lib/time.js';
+import { todayIst, canEnterNewTrade } from '../lib/time.js';
 import { calculateOrderCharges, roundTripCharges } from '../lib/charges.js';
 import { audit, logEvent } from './audit.service.js';
 
@@ -110,7 +110,13 @@ export async function computeRiskLimits() {
     trailing_vol_multiplier: Number(profile.trailing_vol_multiplier ?? 2),
     risk_per_trade_pct: riskPerTradePct,
     risk_budget: round2(pct(riskPerTradePct)),
-    max_holding_minutes: Number(profile.max_holding_minutes ?? 90),
+    stop_atr_multiplier: Number(profile.stop_atr_multiplier ?? config.stopAtrMultiplier),
+    stop_atr_max_pct: Number(profile.stop_atr_max_pct ?? config.stopAtrMaxPct),
+    stop_confirm_buffer_pct: Number(profile.stop_confirm_buffer_pct ?? config.stopConfirmBufferPct),
+    breakeven_activation_pct: Number(profile.breakeven_activation_pct ?? config.breakevenActivationPct),
+    entry_spike_atr_multiple: Number(profile.entry_spike_atr_multiple ?? config.entrySpikeAtrMultiple),
+    entry_spike_pullback_pct: Number(profile.entry_spike_pullback_pct ?? config.entrySpikePullbackPct),
+    max_holding_minutes: Number(profile.max_holding_minutes ?? 240),
     slippage_pct: Number(profile.slippage_pct ?? 0.25),
     allow_reentry_after_stop: Boolean(profile.allow_reentry_after_stop),
     eod_exit_time: profile.eod_exit_time || '15:05',
@@ -143,6 +149,12 @@ export async function updateRiskLimits(body, actor = 'operator') {
     trailing_stop_pct: ['trailing_stop_pct', 0.5, 90],
     trail_activation_pct: ['trail_activation_pct', 0.5, 500],
     risk_per_trade_pct: ['risk_per_trade_pct', 0.1, 100],
+    stop_atr_multiplier: ['stop_atr_multiplier', 0, 5],
+    stop_atr_max_pct: ['stop_atr_max_pct', 1, 45],
+    stop_confirm_buffer_pct: ['stop_confirm_buffer_pct', 0, 10],
+    breakeven_activation_pct: ['breakeven_activation_pct', 0.5, 50],
+    entry_spike_atr_multiple: ['entry_spike_atr_multiple', 0.5, 5],
+    entry_spike_pullback_pct: ['entry_spike_pullback_pct', 0, 15],
     trailing_vol_multiplier: ['trailing_vol_multiplier', 0.5, 10],
     max_holding_minutes: ['max_holding_minutes', 1, 1000],
     slippage_pct: ['slippage_pct', 0, 10],
@@ -176,10 +188,10 @@ export async function updateRiskLimits(body, actor = 'operator') {
     params.push(String(body.trailing_mode));
     updates.push(`trailing_mode = $${params.length}`);
   }
-  if (body.allow_reentry_after_stop === true) {
-    const error = new Error('Automatic re-entry after a stop-loss or trailing-stop exit cannot be enabled.');
-    error.status = 422;
-    throw error;
+  if (body.allow_reentry_after_stop !== undefined) {
+    const value = body.allow_reentry_after_stop === true || body.allow_reentry_after_stop === 'true';
+    params.push(value);
+    updates.push(`allow_reentry_after_stop = $${params.length}`);
   }
   if (body.eod_exit_time !== undefined) {
     if (!/^\d{2}:\d{2}$/.test(String(body.eod_exit_time))) {
@@ -404,73 +416,146 @@ export async function evaluateEntryGate({ mode = 'paper', now = new Date(), open
   };
 }
 
-export function buildPositionPlan({ limits, entryPremium, lotSize, mode = 'paper' }) {
+// Initial stop: the fixed percentage is the minimum distance. ATR can widen it
+// up to stop_atr_max_pct so normal 5-minute noise does not hit the stop.
+export function computeInitialStopLoss({ premium, limits, atr = null }) {
+  const entry = Number(premium);
+  const stopPct = Math.max(0.5, Number(limits.stop_loss_pct ?? 10));
+  const fixedStop = round2(entry * (1 - stopPct / 100));
+  const atrValue = atr == null ? null : Number(atr);
+  const atrMultiple = Number(limits.stop_atr_multiplier ?? config.stopAtrMultiplier);
+  const atrMaxPct = Math.max(0, Number(limits.stop_atr_max_pct ?? config.stopAtrMaxPct));
+  let atrStop = null;
+  if (atrValue != null && Number.isFinite(atrValue) && atrValue > 0
+      && Number.isFinite(atrMultiple) && atrMultiple > 0) {
+    const floorStop = entry * (1 - atrMaxPct / 100);
+    const raw = Math.max(entry - atrValue * atrMultiple, floorStop);
+    const candidate = round2(Math.min(fixedStop, raw));
+    if (candidate < fixedStop) atrStop = candidate;
+  }
+  return { fixed_stop: fixedStop, atr_stop: atrStop, atr: atrValue, fixed_stop_pct: stopPct };
+}
+
+// Risk left for new trades today: the daily loss limit minus the loss already
+// taken (positive P&L does not increase the per-trade risk budget).
+export function remainingDailyLossBudget(daily, limits = null) {
+  const maxLoss = Number(daily?.max_daily_loss ?? limits?.max_daily_loss ?? 0);
+  const dayPnl = Number(daily?.day_pnl ?? 0);
+  if (!Number.isFinite(maxLoss) || maxLoss <= 0) return 0;
+  return round2(Math.max(0, maxLoss + Math.min(0, Number.isFinite(dayPnl) ? dayPnl : 0)));
+}
+
+export function buildPositionPlan({ limits, entryPremium, lotSize, mode = 'paper', atr = null, remainingDailyLoss = null }) {
   const premium = Number(entryPremium);
   const lot = Number(lotSize) || 1;
   if (!Number.isFinite(premium) || premium <= 0) throw new Error('Entry premium is invalid.');
   const maxPerTrade = Number(limits.max_capital_per_trade);
   const capital = Number(limits.capital);
+  const tradeCap = Number.isFinite(maxPerTrade) && maxPerTrade > 0 ? Math.min(capital, maxPerTrade) : capital;
   const slippagePct = Number(limits.slippage_pct ?? 0);
-  let lots = Math.floor(maxPerTrade / (premium * lot));
-  lots = Math.max(0, Math.min(lots, Math.floor(capital / (premium * lot))));
-  if (lots < 1) lots = 0;
-  if (lots === 0) {
+  const maxAffordableLots = Math.floor(tradeCap / (premium * lot));
+  if (maxAffordableLots < 1) {
     const oneLotCost = premium * lot + roundTripCharges({ entryPremium: premium, exitPremium: premium, quantity: lot });
     return {
       ok: false,
-      reason: `One lot needs about ₹${Math.ceil(oneLotCost)} including charges; per-trade cap is ₹${Math.round(maxPerTrade)}.`,
+      reason: `One lot needs about ₹${Math.ceil(oneLotCost)} including charges; available per-trade capital is ₹${Math.round(tradeCap)}.`,
     };
   }
-  // Use one lot by default (maximum one trade per day operating preference).
-  lots = 1;
-  const quantity = lots * lot;
-  const stopLoss = Math.round(premium * (1 - limits.stop_loss_pct / 100) * 100) / 100;
-  const target = Math.round(premium * (1 + limits.target_pct / 100) * 100) / 100;
-  const trailActivation = Math.round(premium * (1 + limits.trail_activation_pct / 100) * 100) / 100;
-  const risk = calculateTradeRisk({ premium, stopLoss, quantity, slippagePct });
-  const maxRisk = risk.total_risk;
-  const requiredCapital = round2(risk.entry_fill * quantity + risk.breakdown.entry_charges);
-  if (requiredCapital > capital) {
-    return { ok: false, reason: `Required capital ₹${requiredCapital} exceeds available ₹${capital}.` };
-  }
+  const target = round2(premium * (1 + limits.target_pct / 100));
+  const trailActivation = round2(premium * (1 + limits.trail_activation_pct / 100));
   // Per-trade risk budget. Enforced whenever the limits carry a budget (all
-  // production paths). One indivisible lot above the budget is rejected.
+  // production paths). A trade can never risk more than the loss left in the
+  // daily limit, so a second trade cannot push the day past max_daily_loss.
   const hasBudget = limits.risk_budget != null || limits.risk_per_trade_pct != null;
   const riskBudget = limits.risk_budget != null
     ? Number(limits.risk_budget)
     : round2((capital * Number(limits.risk_per_trade_pct)) / 100);
-  const riskPctOfCapital = capital > 0 ? round2((maxRisk / capital) * 100) : null;
+  const remaining = remainingDailyLoss == null ? null : Number(remainingDailyLoss);
+  const hasRemaining = remaining != null && Number.isFinite(remaining);
+  const effectiveRiskBudget = hasBudget
+    ? round2(hasRemaining ? Math.max(0, Math.min(riskBudget, remaining)) : riskBudget)
+    : null;
+  const stopInfo = computeInitialStopLoss({ premium, limits, atr });
+  // Prefer the wider ATR stop. If one lot cannot fit the budget with it, fall
+  // back to the fixed stop. If that does not fit either, the trade is blocked.
+  const stopCandidates = [];
+  if (stopInfo.atr_stop != null) stopCandidates.push({ stop: stopInfo.atr_stop, basis: 'atr' });
+  stopCandidates.push({ stop: stopInfo.fixed_stop, basis: 'fixed_pct' });
+  let chosen = null;
+  for (const candidate of stopCandidates) {
+    for (let lots = maxAffordableLots; lots >= 1; lots -= 1) {
+      const risk = calculateTradeRisk({ premium, stopLoss: candidate.stop, quantity: lots * lot, slippagePct });
+      const requiredCapital = round2(risk.entry_fill * lots * lot + risk.breakdown.entry_charges);
+      if (requiredCapital > tradeCap) continue;
+      if (hasBudget && effectiveRiskBudget != null && risk.total_risk > effectiveRiskBudget) continue;
+      chosen = { ...candidate, lots, risk, required_capital: requiredCapital };
+      break;
+    }
+    if (chosen) break;
+  }
   const trailingMode = limits.trailing_mode || 'fixed_pct';
-  const basePlan = {
-    lots,
+  const planBase = {
     lot_size: lot,
-    quantity,
     entry_price: premium,
-    stop_loss: stopLoss,
     target,
     trailing_mode: trailingMode,
     trailing_stop_pct: limits.trailing_stop_pct,
     trailing_vol_multiplier: limits.trailing_vol_multiplier ?? null,
     trail_activation: trailActivation,
-    max_risk: maxRisk,
     risk_budget: hasBudget ? riskBudget : null,
-    risk_pct_of_capital: riskPctOfCapital,
+    effective_risk_budget: effectiveRiskBudget,
+    remaining_daily_loss_budget: hasRemaining ? remaining : null,
+    slippage_pct: slippagePct,
+    mode,
+    atr: stopInfo.atr,
+    fixed_stop: stopInfo.fixed_stop,
+    atr_stop: stopInfo.atr_stop,
+  };
+  if (!chosen) {
+    const fallback = stopCandidates[stopCandidates.length - 1];
+    const fallbackRisk = calculateTradeRisk({ premium, stopLoss: fallback.stop, quantity: lot, slippagePct });
+    const requiredCapital = round2(fallbackRisk.entry_fill * lot + fallbackRisk.breakdown.entry_charges);
+    const byDaily = hasBudget && hasRemaining && effectiveRiskBudget != null && effectiveRiskBudget < riskBudget;
+    const reason = requiredCapital > tradeCap
+      ? `Required capital ₹${requiredCapital} exceeds available ₹${tradeCap}.`
+      : (byDaily
+        ? `One indivisible lot risks ₹${fallbackRisk.total_risk} including charges and slippage; remaining daily loss budget is ₹${effectiveRiskBudget} and per-trade risk budget is ₹${riskBudget} (${limits.risk_per_trade_pct ?? round2((riskBudget / capital) * 100)}% of ₹${capital}).`
+        : `One indivisible lot risks ₹${fallbackRisk.total_risk} including charges and slippage; per-trade risk budget is ₹${riskBudget} (${limits.risk_per_trade_pct ?? round2((riskBudget / capital) * 100)}% of ₹${capital}).`);
+    return {
+      ...planBase,
+      ok: false,
+      lots: 1,
+      quantity: lot,
+      stop_loss: fallback.stop,
+      stop_basis: 'fixed_pct',
+      max_risk: fallbackRisk.total_risk,
+      risk_pct_of_capital: capital > 0 ? round2((fallbackRisk.total_risk / capital) * 100) : null,
+      risk_breakdown: fallbackRisk,
+      estimated_entry_charges: fallbackRisk.breakdown.entry_charges,
+      estimated_exit_charges: fallbackRisk.breakdown.exit_charges,
+      estimated_charges: round2(fallbackRisk.breakdown.entry_charges + fallbackRisk.breakdown.exit_charges),
+      required_capital: requiredCapital,
+      reason,
+    };
+  }
+  const { stop: stopLoss, basis: stopBasis, lots, risk, required_capital: requiredCapital } = chosen;
+  const quantity = lots * lot;
+  const maxRisk = risk.total_risk;
+  return {
+    ok: true,
+    ...planBase,
+    lots,
+    quantity,
+    stop_loss: stopLoss,
+    stop_basis: stopBasis,
+    max_risk: maxRisk,
+    risk_pct_of_capital: capital > 0 ? round2((maxRisk / capital) * 100) : null,
     risk_breakdown: risk,
     estimated_entry_charges: risk.breakdown.entry_charges,
     estimated_exit_charges: risk.breakdown.exit_charges,
     estimated_charges: round2(risk.breakdown.entry_charges + risk.breakdown.exit_charges),
     required_capital: requiredCapital,
-    slippage_pct: slippagePct,
-    mode,
   };
-  if (hasBudget && maxRisk > riskBudget) {
-    return {
-      ...basePlan,
-      ok: false,
-      reason: `One indivisible lot risks ₹${maxRisk} including charges and slippage; per-trade risk budget is ₹${riskBudget} (${limits.risk_per_trade_pct ?? round2((riskBudget / capital) * 100)}% of ₹${capital}).`,
-    };
-  }
-  return { ok: true, ...basePlan };
 }
 
 export async function recordTradeOpened({ day = todayIst(), mode = 'paper' } = {}) {
@@ -580,7 +665,7 @@ export async function riskExposure(mode = 'paper') {
     risk_utilization_pct: riskUtilizationPct,
     risk_per_trade_pct: limits.risk_per_trade_pct,
     trailing_mode: limits.trailing_mode,
-    reentry_blocked: state.reentry_blocked,
+    reentry_blocked: Boolean(state.reentry_blocked && !limits.allow_reentry_after_stop),
     halted: state.halted,
   };
   const checklist = gate.checks;
@@ -660,6 +745,12 @@ export async function riskLimitsPayload() {
       max_daily_loss_pct: Number(profile.max_daily_loss_pct),
       trailing_stop_pct: Number(profile.trailing_stop_pct),
       trail_activation_pct: Number(profile.trail_activation_pct),
+      stop_atr_multiplier: Number(profile.stop_atr_multiplier ?? config.stopAtrMultiplier),
+      stop_atr_max_pct: Number(profile.stop_atr_max_pct ?? config.stopAtrMaxPct),
+      stop_confirm_buffer_pct: Number(profile.stop_confirm_buffer_pct ?? config.stopConfirmBufferPct),
+      breakeven_activation_pct: Number(profile.breakeven_activation_pct ?? config.breakevenActivationPct),
+      entry_spike_atr_multiple: Number(profile.entry_spike_atr_multiple ?? config.entrySpikeAtrMultiple),
+      entry_spike_pullback_pct: Number(profile.entry_spike_pullback_pct ?? config.entrySpikePullbackPct),
       trailing_mode: profile.trailing_mode,
       risk_per_trade_pct: Number(profile.risk_per_trade_pct ?? 6),
       max_trades_per_day: Number(profile.max_trades_per_day),

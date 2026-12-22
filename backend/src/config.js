@@ -77,7 +77,7 @@ export const config = {
     .filter(Boolean),
   noTradeBefore: env.KARNA_NO_TRADE_BEFORE || '10:00',
   noTradeAfter: env.KARNA_NO_TRADE_AFTER || '15:00',
-  maxTradesPerDay: num(env.KARNA_MAX_TRADES_PER_DAY, 1),
+  maxTradesPerDay: num(env.KARNA_MAX_TRADES_PER_DAY, 2),
 
   // Market data thresholds (seconds).
   quoteLiveSeconds: num(env.KARNA_QUOTE_LIVE_SECONDS, 10),
@@ -97,6 +97,13 @@ export const config = {
   optionMaxSpreadPct: num(env.KARNA_OPTION_MAX_SPREAD_PCT, 2),
   optionMinVolume: num(env.KARNA_OPTION_MIN_VOLUME, 500),
   optionMinOpenInterest: num(env.KARNA_OPTION_MIN_OPEN_INTEREST, 500),
+  // Risk-aware entry and exit rules (defaults; risk_limits is authoritative).
+  stopAtrMultiplier: num(env.KARNA_STOP_ATR_MULTIPLIER, 1.5),
+  stopAtrMaxPct: num(env.KARNA_STOP_ATR_MAX_PCT, 20),
+  stopConfirmBufferPct: num(env.KARNA_STOP_CONFIRM_BUFFER_PCT, 2),
+  breakevenActivationPct: num(env.KARNA_BREAKEVEN_ACTIVATION_PCT, 8),
+  entrySpikeAtrMultiple: num(env.KARNA_ENTRY_SPIKE_ATR_MULTIPLE, 2),
+  entrySpikePullbackPct: num(env.KARNA_ENTRY_SPIKE_PULLBACK_PCT, 3),
   // Hard lookback gate: option contracts need this many genuine 5m candles.
   optionCandleLookback: 40,
   niftyCandleLookback: 40,

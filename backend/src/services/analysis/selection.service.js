@@ -3,6 +3,7 @@ import { getStoredCandles } from '../market/candle.service.js';
 import { getLatestQuoteWithFreshness } from '../market/tick.service.js';
 import { analyzeOptionContract, evaluateAffordability } from './optionAnalysis.service.js';
 import { roundTripCharges } from '../../lib/charges.js';
+import { buildPositionPlan } from '../risk.service.js';
 
 function clamp(value, min, max) {
   return Math.max(min, Math.min(max, value));
@@ -311,6 +312,58 @@ function buildExecutionAffordability(affordability, { capital, fallbackLotSize }
   };
 }
 
+// Anti-spike entry check: after a wide impulse candle, do not buy near its high.
+// Wait for a pullback of at least entry_spike_pullback_pct from that high.
+export function evaluateEntrySpike({ candles, premium, atr = null, limits = {} }) {
+  const spikeMultiple = Number(limits.entry_spike_atr_multiple ?? config.entrySpikeAtrMultiple);
+  const pullbackPct = Number(limits.entry_spike_pullback_pct ?? config.entrySpikePullbackPct);
+  const last = Array.isArray(candles) && candles.length ? candles[candles.length - 1] : null;
+  const atrValue = atr == null ? null : Number(atr);
+  const price = premium == null ? null : Number(premium);
+  if (!last || price == null || !Number.isFinite(price) || price <= 0
+      || atrValue == null || !Number.isFinite(atrValue) || atrValue <= 0
+      || !Number.isFinite(spikeMultiple) || spikeMultiple <= 0) {
+    return { ok: true, spike: false, reasons: [], atr: atrValue };
+  }
+  const high = Number(last.high);
+  const low = Number(last.low);
+  const range = high - low;
+  const spike = range >= spikeMultiple * atrValue;
+  const pullbackFromHighPct = high > 0 ? ((high - price) / high) * 100 : null;
+  const reasons = [];
+  if (spike && pullbackFromHighPct != null && pullbackFromHighPct < pullbackPct) {
+    reasons.push(`Entry premium ₹${round(price)} is only ${round(pullbackFromHighPct)}% below the spike candle high ₹${round(high)} (need at least ${pullbackPct}% pullback; candle range is ${round(range / atrValue)}x ATR). Wait for a pullback.`);
+  }
+  return {
+    ok: reasons.length === 0,
+    spike,
+    candle_range: round(range),
+    range_atr_multiple: round(range / atrValue),
+    pullback_from_high_pct: pullbackFromHighPct == null ? null : round(pullbackFromHighPct),
+    reasons,
+  };
+}
+
+// One-lot risk fit against the per-trade budget and the loss left in the daily
+// limit. Uses the same plan builder as execution, so selection and entry agree.
+export function evaluateRiskFit({ premium, lotSize, limits = null, atr = null, remainingDailyLoss = null }) {
+  const entry = premium == null ? null : Number(premium);
+  const lot = Number(lotSize) || 0;
+  if (entry == null || !Number.isFinite(entry) || entry <= 0 || !lot || !limits) {
+    return { ok: true, reason: null };
+  }
+  const hasBudget = limits.risk_budget != null || limits.risk_per_trade_pct != null;
+  if (!hasBudget) return { ok: true, reason: null };
+  const plan = buildPositionPlan({ limits, entryPremium: entry, lotSize: lot, atr, remainingDailyLoss });
+  return {
+    ok: Boolean(plan.ok),
+    reason: plan.ok ? null : (plan.reason ?? null),
+    stop_loss: plan.stop_loss ?? null,
+    max_risk: plan.max_risk ?? null,
+    effective_risk_budget: plan.effective_risk_budget ?? null,
+  };
+}
+
 export async function scanSide({
   side,
   contracts,
@@ -322,6 +375,8 @@ export async function scanSide({
   now = new Date(),
   requiredCandles = config.optionCandleLookback,
   riskBlockers = [],
+  riskLimits = null,
+  remainingDailyLoss = null,
 }) {
   const limits = selectionLimits();
   const sideContracts = contracts.filter((contract) => contract.option_type === side);
@@ -368,6 +423,11 @@ export async function scanSide({
       contractQuality: qualityScore,
       affordability,
     });
+    const atrValue = analysis.indicators?.atr14 ?? null;
+    const entrySpike = evaluateEntrySpike({ candles, premium: executablePremium, atr: atrValue, limits: riskLimits ?? {} });
+    const riskFit = riskLimits
+      ? evaluateRiskFit({ premium: executablePremium, lotSize: contract.lot_size, limits: riskLimits, atr: atrValue, remainingDailyLoss })
+      : { ok: true, reason: null };
 
     // Mandatory eligibility sequence. Score is calculated later and never
     // overrides a failed check.
@@ -389,11 +449,8 @@ export async function scanSide({
     for (const reason of premiumRange.reasons) addReason(reason);
     // 3. Strike suitability filter.
     for (const reason of strikeSuitability.reasons) addReason(reason);
-    // 4. Liquidity filter.
+    // 4. Liquidity filter, then any remaining analysis blockers.
     for (const reason of liquidity.reasons) addReason(reason);
-    for (const blocker of analysis.blockers) {
-      if (/spread|volume|bid/i.test(blocker)) addReason(blocker);
-    }
     // 5. Option data and technical indicators.
     for (const blocker of analysis.blockers) addReason(blocker);
     if (analysis.status !== 'READY' && reasons.length === 0) {
@@ -405,21 +462,25 @@ export async function scanSide({
     if (analysis.option_technical_score == null || analysis.option_technical_score < minScore) {
       addReason(`Option technical score ${analysis.option_technical_score ?? '—'} is below ${minScore}.`);
     }
+    // 5b. Anti-spike entry: do not buy the top of an impulse candle.
+    for (const reason of entrySpike.reasons) addReason(reason);
     // 6. NIFTY directional alignment.
     const opposite = (side === 'CE' && niftyDirection === 'bearish') || (side === 'PE' && niftyDirection === 'bullish');
     if (opposite) addReason(`Option direction conflicts with NIFTY ${niftyDirection}.`);
     if (analysis.signal_relationship && /PREMIUM DIVERGENCE|NOT ALIGNED/.test(analysis.signal_relationship)) {
       addReason(analysis.signal_relationship);
     }
-    // 7. One-lot affordability, including charges and per-trade cap.
+    // Setup checks above do not depend on capital, risk budget or gate state.
+    const technicalReasons = [...reasons];
+    // 7. Risk validation (gate-level blockers).
+    for (const reason of riskBlockers) addReason(reason);
+    // 8. One-lot affordability, including charges and per-trade cap.
     if (affordability.status !== 'PASS') addReason(affordability.reason);
     if (affordability.status === 'PASS' && affordability.one_lot_total_cost == null) {
       addReason('One-lot total cost including charges cannot be established.');
     }
-    // 8. Risk validation.
-    for (const reason of riskBlockers) addReason(reason);
-
-    const executionEligible = reasons.length === 0;
+    const allBlockers = riskFit.ok ? [...reasons] : [...reasons, ...(riskFit.reason ? [riskFit.reason] : [])];
+    const executionEligible = allBlockers.length === 0;
     if (executionEligible) technicalEligibleCount += 1;
 
     const suitability = suitabilityScore({ strikeSuitability, liquidity });
@@ -457,10 +518,16 @@ export async function scanSide({
       strike_suitability: strikeSuitability,
       liquidity,
       affordability,
+      technical_ok: technicalReasons.length === 0,
+      affordability_ok: affordability.status === 'PASS' && affordability.one_lot_total_cost != null,
+      risk_fit: riskFit.ok,
+      risk_fit_reason: riskFit.reason ?? null,
+      risk_fit_detail: riskFit,
+      entry_spike: entrySpike,
       execution_eligibility: executionEligible ? 'PASS' : 'FAIL',
-      execution_reason: executionEligible ? 'All mandatory option checks passed.' : reasons[0],
-      rejection_reason: executionEligible ? null : reasons.join(' · '),
-      blockers: reasons,
+      execution_reason: executionEligible ? 'All mandatory option checks passed.' : (allBlockers[0] ?? 'Not eligible.'),
+      rejection_reason: executionEligible ? null : allBlockers.join(' · '),
+      blockers: allBlockers,
       option_analysis: analysis.option_analysis,
       indicators: analysis.indicators,
       status: executionEligible
@@ -495,7 +562,23 @@ export async function scanSide({
   // cannot afford are never offered, ranked or reported.
   const diagnosticRows = affordable.slice(0, 3);
   const diagnostics = diagnosticRows.map((row, index) => candidateDiagnostic(row, row.eligible_rank ?? index + 1));
-  const best = eligible[0] ?? null;
+  // No cheap-strike fallback: the highest-ranked setup must itself be affordable
+  // and fit the risk budget. If not, this side waits instead of rotating to a
+  // lower-ranked strike only because it is cheaper.
+  const topTechnical = rows.find((row) => row.technical_ok) ?? null;
+  let best = null;
+  let noSelectionReason = null;
+  if (topTechnical) {
+    if (topTechnical.affordability_ok === false) {
+      noSelectionReason = `Best setup ${topTechnical.symbol} is not affordable: ${topTechnical.affordability?.reason ?? 'one lot does not fit the available capital.'}`;
+    } else if (!topTechnical.risk_fit) {
+      noSelectionReason = `Best setup ${topTechnical.symbol} exceeds the risk budget: ${topTechnical.risk_fit_reason ?? topTechnical.rejection_reason ?? 'one lot does not fit the risk budget.'}`;
+    } else if (topTechnical.execution_eligibility === 'PASS') {
+      best = topTechnical;
+    } else {
+      noSelectionReason = `Best setup ${topTechnical.symbol} did not pass entry checks: ${topTechnical.blockers?.[0] ?? 'check failed.'}`;
+    }
+  }
   const fallbackLotSize = sideContracts[0]?.lot_size ?? null;
   const executionAffordability = buildExecutionAffordability(best?.affordability ?? null, {
     capital,
@@ -549,13 +632,13 @@ export async function scanSide({
         execution_affordability: executionAffordability,
         candidate_diagnostics: diagnostics,
         candidates: [],
-        reason: affordable.length
+        reason: noSelectionReason ?? (affordable.length
           ? (riskBlockers.length
             ? `Risk validation failed: ${riskBlockers[0]}`
             : (affordable[0].execution_reason || 'No affordable contract cleared the mandatory checks.'))
           : (rows.length
             ? 'No contract for the current expiry fits your available capital in one lot.'
-            : `No ${side} contracts are stored for the current expiry.`),
+            : `No ${side} contracts are stored for the current expiry.`)),
         diagnostics: diagnostics.map((item) => ({ symbol: item.symbol, status: item.status, reason: item.reason })),
       };
 

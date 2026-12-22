@@ -17,6 +17,7 @@ import { evaluateExitIntelligence } from '../exitIntelligence.service.js';
 import { ensureSession, getCredentialsDecrypted, brokerStatus } from '../broker/broker.service.js';
 import * as angel from '../broker/angel.client.js';
 import { logEvent, audit } from '../audit.service.js';
+import { enqueueLocalNotification } from '../notification.service.js';
 
 export async function getMode() {
   const row = await one(`SELECT value FROM app_settings WHERE key = 'mode'`);
@@ -188,6 +189,13 @@ export async function placePaperEntry({ decision, contract, entryPrice, plan, re
   await recordTradeOpened({ day, mode });
   await logEvent('info', 'execution', `PAPER BUY ${contract.symbol} x${quantity} at ₹${entryPrice}.`);
   await audit('agent', 'paper_entry', 'positions', result.position.id, { symbol: contract.symbol, quantity, entryPrice });
+  await enqueueLocalNotification({
+    level: 'info',
+    category: 'entry',
+    title: `PAPER ENTRY · ${contract.symbol}`,
+    body: `BUY ${quantity} at ₹${entryPrice} · stop ₹${plan.stop_loss ?? '—'} · target ₹${plan.target ?? '—'}`,
+    entityId: result.position.id,
+  });
   return result;
 }
 
@@ -273,6 +281,13 @@ export async function closePosition(positionId, { exitPrice = null, reason = 'MA
   });
   await logEvent('info', 'execution', `PAPER SELL ${position.symbol} x${quantity} at ₹${price} (${reason}); net ${net}.`);
   await audit('agent', 'exit_position', 'positions', positionId, { price, reason, net });
+  await enqueueLocalNotification({
+    level: net >= 0 ? 'info' : 'warning',
+    category: 'exit',
+    title: `${targetMode === 'live' ? 'LIVE' : 'PAPER'} EXIT · ${position.symbol}`,
+    body: `SELL ${quantity} at ₹${price} · ${reason} · net ${net >= 0 ? '+' : ''}₹${net}`,
+    entityId: positionId,
+  });
   return {
     ...closed,
     exit_price: price,
@@ -301,6 +316,8 @@ export async function applyTrailingStop({ position, price, limits, atrValue = nu
     currentStop,
     activationPrice: position.trail_activation == null ? null : Number(position.trail_activation),
     trailActivationPct: limits.trail_activation_pct,
+    breakevenActivationPct: limits.breakeven_activation_pct ?? null,
+    breakevenPrice: Number(position.entry_price),
     trailingStopPct: limits.trailing_stop_pct,
     atr: atrValue,
     atrMultiplier: limits.trailing_vol_multiplier,
@@ -355,10 +372,12 @@ export async function monitorPositions(now = new Date()) {
       if (price == null) continue;
       let optionIndicators = null;
       let atrPrev = null;
+      let lastCandleClose = null;
       try {
         const candles = await getStoredCandles(position.instrument_token, config.candleInterval, 80);
         if (candles.length) {
           optionIndicators = computeIndicatorSet(candles);
+          lastCandleClose = candles[candles.length - 1].close == null ? null : Number(candles[candles.length - 1].close);
           const prevAtrSeries = atr(candles.slice(0, -1), 14);
           atrPrev = prevAtrSeries[prevAtrSeries.length - 1] ?? null;
         }
@@ -384,6 +403,7 @@ export async function monitorPositions(now = new Date()) {
           niftyAnalysis,
           optionIndicators,
           atrPrev,
+          lastCandleClose,
           premiumMomentum: optionIndicators?.premium_momentum_5_pct ?? null,
         },
       });
@@ -495,6 +515,13 @@ export async function placeLiveEntry({ decision, contract, quantity, entryPrice,
               plan.lot_size, filledQty || quantity, avgPrice, plan.stop_loss, plan.target, plan.trail_activation, plan.trailing_mode ?? 'fixed_pct'],
           );
           await query(`UPDATE trade_decisions SET status = 'executed', entry_price = $1, quantity = $2 WHERE id = $3`, [avgPrice, filledQty || quantity, decision.id]);
+          await enqueueLocalNotification({
+            level: 'info',
+            category: 'entry',
+            title: `LIVE ENTRY · ${contract.symbol}`,
+            body: `BUY ${filledQty || quantity} at ₹${avgPrice} · account balance will be updated after broker reconciliation`,
+            entityId: pos.rows[0]?.id ?? null,
+          });
           return { ok: true, order_id: brokerOrderId, position: pos.rows[0], status: mapped };
         }
       }
@@ -535,6 +562,15 @@ export async function placeLiveExit(position, reason) {
       brokerOrderId ? 'SUBMITTED' : 'SUBMISSION_UNVERIFIED', JSON.stringify(payload), JSON.stringify(result ?? null)],
   );
   await logEvent('warn', 'execution', `Live SELL submitted for ${position.symbol}: ${reason}.`, { brokerOrderId });
+  if (brokerOrderId) {
+    await enqueueLocalNotification({
+      level: 'warning',
+      category: 'exit',
+      title: `LIVE EXIT · ${position.symbol}`,
+      body: `SELL ${position.quantity} submitted · ${reason}`,
+      entityId: position.id,
+    });
+  }
   return { ok: Boolean(brokerOrderId), order_id: brokerOrderId, reason };
 }
 

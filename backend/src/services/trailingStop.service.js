@@ -24,6 +24,8 @@ export function computeTrailingStop({
   currentStop = null,
   activationPrice = null,
   trailActivationPct = 20,
+  breakevenActivationPct = null,
+  breakevenPrice = null,
   trailingStopPct = 15,
   atr = null,
   atrMultiplier = 2,
@@ -39,7 +41,25 @@ export function computeTrailingStop({
   const activation = activationPrice != null
     ? Number(activationPrice)
     : entryValue * (1 + Number(trailActivationPct) / 100);
+  // Breakeven protection can arm before the trailing stop activates.
+  let breakevenStop = null;
+  const bePct = breakevenActivationPct == null ? null : Number(breakevenActivationPct);
+  if (bePct != null && Number.isFinite(bePct) && bePct > 0
+      && highestValue >= entryValue * (1 + bePct / 100)) {
+    const beCandidate = roundTick(breakevenPrice != null ? Number(breakevenPrice) : entryValue, tickSize);
+    if (beCandidate != null && beCandidate > (baseStop > 0 ? baseStop : 0)) breakevenStop = beCandidate;
+  }
   if (highestValue < activation) {
+    if (existing == null && breakevenStop != null) {
+      return {
+        changed: true,
+        stop: breakevenStop,
+        candidate: breakevenStop,
+        activation_price: activation,
+        reason: `Breakeven stop armed: highest ${highestValue} reached +${bePct}%.`,
+        mode: 'breakeven',
+      };
+    }
     return {
       changed: false,
       stop: existing ?? (baseStop > 0 ? baseStop : null),
@@ -72,7 +92,7 @@ export function computeTrailingStop({
     engineReason = `Fixed trail ${trailingStopPct}% below highest ${highestValue}.`;
   }
   const candidate = roundTick(rawCandidate, tickSize);
-  const floor = Math.max(baseStop > 0 ? baseStop : 0, existing ?? 0);
+  const floor = Math.max(baseStop > 0 ? baseStop : 0, existing ?? 0, existing == null ? (breakevenStop ?? 0) : 0);
   const next = Math.max(candidate, floor);
   if (existing != null && next <= existing) {
     return {

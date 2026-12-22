@@ -8,10 +8,14 @@ const NUMERIC_FIELDS = [
   ['max_capital_per_trade', 'MAX CAPITAL / TRADE'],
   ['max_daily_loss', 'MAX DAILY LOSS'],
   ['risk_per_trade_pct', 'RISK / TRADE % (HARD CAP 10)'],
-  ['stop_loss_pct', 'STOP LOSS %'],
-  ['target_pct', 'TARGET %'],
+  ['stop_loss_pct', 'STOP LOSS % (MINIMUM)'],
+  ['stop_atr_multiplier', 'STOP ATR MULTIPLIER'],
+  ['stop_atr_max_pct', 'STOP ATR MAX %'],
+  ['breakeven_activation_pct', 'BREAKEVEN AT +%'],
+  ['target_pct', 'TARGET % (TRAIL RUNS AFTER)'],
   ['trail_activation_pct', 'TRAIL ACTIVATION %'],
   ['trailing_stop_pct', 'TRAILING STOP %'],
+  ['entry_spike_pullback_pct', 'SPIKE PULLBACK MIN %'],
 ]
 const INTEGER_FIELDS = [
   ['max_trades_per_day', 'MAX TRADES / DAY (HARD CAP 5)'],
@@ -263,7 +267,8 @@ export default function Risk() {
               <p className="plate-note">
                 Hard ceilings: max trades/day {form?.hard_ceilings?.max_trades_per_day}, daily loss {form?.hard_ceilings?.max_daily_loss_pct}%,
                 risk/trade {form?.hard_ceilings?.risk_per_trade_pct}%, stop {form?.hard_ceilings?.stop_loss_pct}%, trailing {form?.hard_ceilings?.trailing_stop_pct}%.
-                Automatic re-entry after a stop exit is always off.
+                Re-entry after a stop exit is allowed within the daily trade cap. Stops use ATR when it fits the risk budget, else the fixed stop.
+                A stop needs a 5-minute close below it or a 2% breach. Breakeven arms at +{form?.breakeven_activation_pct ?? 8}%; trailing starts at +{form?.trail_activation_pct ?? 10}% and protects profit after target.
               </p>
             </>
           )}

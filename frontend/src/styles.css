@@ -730,15 +730,14 @@ ul { padding: 0; list-style: none; }
 .trc-check { box-sizing: border-box; display: grid; grid-template-columns: 14px minmax(0, 1fr) auto; align-items: center; gap: 5px; min-height: 26px; padding: 2px 0; border-top: 1px solid rgba(150, 172, 179, 0.07); }
 .trc-mark { display: inline-grid; place-items: center; width: 14px; height: 14px; flex: 0 0 auto; font-family: var(--font); font-size: 13px; font-weight: 600; line-height: 1; }
 .trc-mark--pass { color: var(--green); }
-.trc-mark--fail { color: var(--red); }
+.trc-mark--fail { color: rgb(255, 30, 0); }
 .trc-mark--warning { color: var(--orange); }
 .trc-check-label { min-width: 0; overflow: hidden; color: var(--steel); font-family: var(--font); font-size: 13px; font-weight: 500; line-height: 1.2; text-overflow: ellipsis; white-space: nowrap; }
-.trc-check-meta { display: flex; align-items: center; justify-content: flex-end; gap: 5px; min-width: 0; }
+.trc-check-meta { display: flex; align-items: center; justify-content: flex-end; min-width: 0; }
 .trc-check-value { min-width: 0; color: #c4ced1; font-family: var(--font); font-size: 12px; font-weight: 500; line-height: 1.2; text-align: right; white-space: nowrap; }
-.trc-state { flex: 0 0 auto; padding: 2px 4px; border: 1px solid currentColor; font-family: var(--font); font-size: 11px; font-weight: 600; letter-spacing: 0.02em; line-height: 1.1; }
-.trc-state--pass { color: var(--green); }
-.trc-state--fail { color: var(--red); }
-.trc-state--warning { color: var(--orange); }
+.trc-check--pass .trc-check-value { color: var(--green); }
+.trc-check--fail .trc-check-value { color: rgb(255, 30, 0); }
+.trc-check--warning .trc-check-value { color: var(--orange); }
 .trc-diagnostics { max-height: 180px; overflow: auto; padding: 6px 7px; border: 1px solid rgba(150, 172, 179, 0.14); background: rgba(0, 0, 0, 0.3); scrollbar-width: thin; }
 .trc-diagnostics p { display: grid; gap: 3px; margin: 0; padding: 4px 0; border-bottom: 1px solid rgba(150, 172, 179, 0.08); color: var(--muted); font-family: var(--font); font-size: 12px; line-height: 1.35; overflow-wrap: anywhere; }
 .trc-diagnostics p:last-child { border-bottom: 0; }
@@ -750,7 +749,7 @@ ul { padding: 0; list-style: none; }
 .trc-check--decision { min-height: 27px; }
 .trc-check--decision .trc-check-value { color: #f3f5f6; font-family: var(--font); font-size: 17px; font-weight: 700; line-height: 1.1; }
 .trc-check--decision.trc-check--pass .trc-check-value { color: var(--green); }
-.trc-check--decision.trc-check--fail .trc-check-value { color: var(--red); }
+.trc-check--decision.trc-check--fail .trc-check-value { color: rgb(255, 30, 0); }
 .trc-check--decision.trc-check--warning .trc-check-value { color: var(--orange); }
 
 /* Bottom command bar */

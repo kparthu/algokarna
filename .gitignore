@@ -4,6 +4,7 @@
 
 # Database backups and recovery files
 .database-backups/
+*.sql
 
 # PostgreSQL temporary files
 *.log

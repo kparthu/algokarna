@@ -34,6 +34,66 @@ test('Position plan refuses when one lot exceeds capital or per-trade cap', () =
   assert.match(tooExpensive.reason, /One lot needs/);
 });
 
+test('Dynamic lot sizing uses the largest whole-lot quantity that fits cash and risk', () => {
+  const dynamicBase = {
+    capital: 10000,
+    max_capital_per_trade: 10000,
+    stop_loss_pct: 10,
+    target_pct: 40,
+    trailing_stop_pct: 25,
+    trail_activation_pct: 20,
+    trailing_mode: 'ratchet',
+    slippage_pct: 0.25,
+  };
+
+  // Cash alone can buy many lots; the plan is not fixed to one or two lots.
+  const cashRich = buildPositionPlan({
+    limits: { ...dynamicBase, risk_budget: 10000, risk_per_trade_pct: 100 },
+    entryPremium: 20,
+    lotSize: 65,
+    mode: 'paper',
+  });
+  assert.equal(cashRich.ok, true);
+  assert.equal(cashRich.lots, 7);
+  assert.equal(cashRich.quantity, 455);
+
+  // With ₹55.15 premium, a 9% risk budget allows 2 lots.
+  const ninePct = buildPositionPlan({
+    limits: { ...dynamicBase, risk_budget: 900, risk_per_trade_pct: 9 },
+    entryPremium: 55.15,
+    lotSize: 65,
+    mode: 'paper',
+  });
+  assert.equal(ninePct.ok, true);
+  assert.equal(ninePct.lots, 2);
+  assert.equal(ninePct.quantity, 130);
+  assert.ok(ninePct.max_risk <= 900);
+
+  // A 7% risk budget allows only 1 lot for the same trade.
+  const sevenPct = buildPositionPlan({
+    limits: { ...dynamicBase, risk_budget: 700, risk_per_trade_pct: 7 },
+    entryPremium: 55.15,
+    lotSize: 65,
+    mode: 'paper',
+  });
+  assert.equal(sevenPct.ok, true);
+  assert.equal(sevenPct.lots, 1);
+  assert.equal(sevenPct.quantity, 65);
+  assert.ok(sevenPct.max_risk <= 700);
+
+  // The per-trade cap limits lots even when cash and risk budget allow more.
+  const capped = buildPositionPlan({
+    limits: { ...dynamicBase, max_capital_per_trade: 4000, risk_budget: 900, risk_per_trade_pct: 9 },
+    entryPremium: 55.15,
+    lotSize: 65,
+    mode: 'paper',
+  });
+  assert.equal(capped.ok, true);
+  assert.equal(capped.lots, 1);
+  assert.equal(capped.quantity, 65);
+  assert.ok(capped.required_capital <= 4000);
+});
+
 test('Backtest metrics cover all required report fields and are reproducible', () => {
   const trades = [
     { net_pnl: 100, charges: 5 },

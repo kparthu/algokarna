@@ -1,7 +1,7 @@
 import express from 'express';
 import cookieParser from 'cookie-parser';
 import { config } from './config.js';
-import { errorHandler } from './lib/errors.js';
+import { errorHandler, asyncRoute } from './lib/errors.js';
 import { attachSession } from './middleware/auth.js';
 import authRoutes from './routes/auth.routes.js';
 import brokerRoutes from './routes/broker.routes.js';
@@ -10,6 +10,14 @@ import agentRoutes from './routes/agent.routes.js';
 import { riskRouter, paperRouter, liveRouter, journalRouter } from './routes/trading.routes.js';
 import { reportsRouter, backtestRouter, strategiesRouter, learningRouter, intelligenceRouter, chatRouter, transcriptsRouter } from './routes/analytics.routes.js';
 import { publicRouter, dashboardRouter, systemRouter, healthRouter } from './routes/system.routes.js';
+import { getPendingLocalNotifications, ackLocalNotifications } from './services/notification.service.js';
+
+function isLocalControlRequest(req) {
+  const token = process.env.KARNA_LOCAL_CONTROL_TOKEN || '';
+  const remote = req.socket.remoteAddress || '';
+  const loopback = ['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(remote);
+  return Boolean(token) && loopback && req.headers['x-karna-local-token'] === token;
+}
 
 export function createApp() {
   const app = express();
@@ -35,16 +43,32 @@ export function createApp() {
   // Local-only graceful shutdown for the tray controller. Requires the
   // per-launch control token and a loopback connection.
   app.post('/api/local/shutdown', (req, res) => {
-    const token = process.env.KARNA_LOCAL_CONTROL_TOKEN || '';
-    const remote = req.socket.remoteAddress || '';
-    const loopback = ['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(remote);
-    if (!token || !loopback || req.headers['x-karna-local-token'] !== token) {
+    if (!isLocalControlRequest(req)) {
       res.status(404).json({ detail: 'Not found.' });
       return;
     }
     res.json({ status: 'shutting_down' });
     setTimeout(() => process.kill(process.pid, 'SIGTERM'), 100);
   });
+
+  // Local-only desktop notification queue for the tray controller.
+  app.get('/api/local/notifications', asyncRoute(async (req, res) => {
+    if (!isLocalControlRequest(req)) {
+      res.status(404).json({ detail: 'Not found.' });
+      return;
+    }
+    const notifications = await getPendingLocalNotifications(req.query.limit);
+    res.json({ notifications });
+  }));
+
+  app.post('/api/local/notifications/ack', asyncRoute(async (req, res) => {
+    if (!isLocalControlRequest(req)) {
+      res.status(404).json({ detail: 'Not found.' });
+      return;
+    }
+    const acknowledged = await ackLocalNotifications(req.body?.ids);
+    res.json({ acknowledged });
+  }));
 
   app.use(attachSession);
 

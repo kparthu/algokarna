@@ -20,12 +20,11 @@ function StatusMark({ status }) {
 
 function CheckRow({ label, status, value, title = value }) {
   return (
-    <div className={`trc-check${label === 'Decision' ? ` trc-check--decision trc-check--${status.toLowerCase()}` : ''}`}>
+    <div className={`trc-check trc-check--${status.toLowerCase()}${label === 'Decision' ? ' trc-check--decision' : ''}`}>
       <StatusMark status={status} />
       <span className="trc-check-label">{label}</span>
       <span className="trc-check-meta">
         <span className="trc-check-value" title={title}>{value || '—'}</span>
-        <b className={`trc-state trc-state--${status.toLowerCase()}`}>{status}</b>
       </span>
     </div>
   )

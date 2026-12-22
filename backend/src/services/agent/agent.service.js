@@ -12,7 +12,7 @@ import { generateSignal } from '../analysis/signal.service.js';
 import { scanSide, selectFinalSide } from '../analysis/selection.service.js';
 import { analyzeOptionPremium, classifyMarketCondition } from '../analysis/marketAnalysis.service.js';
 import { computeTradeQualityScore, getQualityWeights } from '../analysis/qualityScore.service.js';
-import { computeRiskLimits, evaluateEntryGate, buildPositionPlan, getRiskState, computeDailyPnl, getEmergencyLock, logRiskCalculation } from '../risk.service.js';
+import { computeRiskLimits, evaluateEntryGate, buildPositionPlan, getRiskState, computeDailyPnl, getEmergencyLock, logRiskCalculation, remainingDailyLossBudget } from '../risk.service.js';
 import {
   getMode, getLiveArmed, getOpenPositions, getRecentDecisions, placePaperEntry, buildPositionPlan as _plan,
 } from '../execution/execution.service.js';
@@ -102,6 +102,7 @@ export async function analyseMarket({ now = new Date(), capital = null } = {}) {
     : Number(capital);
   const maxCapitalPerTrade = gate.limits.max_capital_per_trade ?? null;
   const riskBlockers = gate.allowed ? [] : [...gate.reasons];
+  const remainingDailyLoss = remainingDailyLossBudget(gate.daily_pnl, gate.limits);
 
   const marketOpen = isMarketOpen(now);
   if (!marketOpen) {
@@ -118,6 +119,8 @@ export async function analyseMarket({ now = new Date(), capital = null } = {}) {
     niftyAnalysis,
     now,
     riskBlockers,
+    riskLimits: gate.limits,
+    remainingDailyLoss,
   };
   const [ceScan, peScan] = await Promise.all([
     scanSide({ side: 'CE', contracts, ...scanArgs }),
@@ -395,11 +398,14 @@ export async function runCycle({ execute = true, source = 'scheduler', now = new
       if (!contractRow) {
         reasons.push('Selected contract details are unavailable.');
       } else {
+        const atrValue = contractRow.analysis?.indicators?.atr14 ?? contractRow.indicators?.atr14 ?? null;
         plan = buildPositionPlan({
           limits: gate.limits,
           entryPremium: chosen.selection.premium,
           lotSize: contractRow.lot_size,
           mode,
+          atr: atrValue,
+          remainingDailyLoss: remainingDailyLossBudget(gate.daily_pnl, gate.limits),
         });
         if (!plan.ok) reasons.push(plan.reason);
       }
@@ -443,8 +449,11 @@ export async function runCycle({ execute = true, source = 'scheduler', now = new
       daily_pnl: gate.daily_pnl ?? null,
       plan: plan ? {
         ok: Boolean(plan.ok), reason: plan.reason ?? null, max_risk: plan.max_risk ?? null,
-        risk_budget: plan.risk_budget ?? null, risk_pct_of_capital: plan.risk_pct_of_capital ?? null,
-        quantity: plan.quantity ?? null, stop_loss: plan.stop_loss ?? null, trailing_mode: plan.trailing_mode ?? null,
+        risk_budget: plan.risk_budget ?? null, effective_risk_budget: plan.effective_risk_budget ?? null,
+        remaining_daily_loss_budget: plan.remaining_daily_loss_budget ?? null,
+        risk_pct_of_capital: plan.risk_pct_of_capital ?? null,
+        quantity: plan.quantity ?? null, stop_loss: plan.stop_loss ?? null, stop_basis: plan.stop_basis ?? null,
+        atr: plan.atr ?? null, trailing_mode: plan.trailing_mode ?? null,
       } : null,
       reasons: decisionStatus === 'blocked' ? reasons : [],
     };
@@ -725,7 +734,7 @@ export async function getAgentStatus() {
       risk_budget: limits.risk_budget,
       risk_per_trade_pct: limits.risk_per_trade_pct,
       emergency_lock: emergencyLock,
-      reentry_blocked: Boolean(riskState.reentry_blocked),
+      reentry_blocked: Boolean(riskState.reentry_blocked && !limits.allow_reentry_after_stop),
     },
     positions: positionList,
     decisions,
@@ -768,7 +777,7 @@ export async function getAgentStatus() {
       realised_pnl: riskRealised,
       halted: riskState.halted,
       halt_reason: riskState.halt_reason,
-      reentry_blocked: Boolean(riskState.reentry_blocked),
+      reentry_blocked: Boolean(riskState.reentry_blocked && !limits.allow_reentry_after_stop),
       last_exit_reason: riskState.last_exit_reason ?? null,
       lock_source: riskState.lock_source ?? null,
     },

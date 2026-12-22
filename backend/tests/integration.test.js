@@ -23,6 +23,8 @@ const { runBacktest, runTrailingComparison } = await import('../src/services/bac
 const { reportSummary } = await import('../src/services/reports.service.js');
 const { readiness, trainOutcomeModel } = await import('../src/services/training.service.js');
 const { getPerformanceIntelligence } = await import('../src/services/performance.service.js');
+const { scanSide } = await import('../src/services/analysis/selection.service.js');
+const { processTick, clearLiveState } = await import('../src/services/market/tick.service.js');
 const { todayIst } = await import('../src/lib/time.js');
 const { makeCandles } = await import('./helpers.js');
 
@@ -31,7 +33,8 @@ async function resetDb() {
     ticks, candles, option_chain_snapshots, indicator_snapshots, market_regimes, signals, trade_decisions, orders,
     positions, trade_executions, trade_journal, risk_limits, risk_state, daily_performance, ai_analyses,
     training_runs, model_versions, training_datasets, backtest_runs, backtest_trades, system_events, audit_logs,
-    stop_modifications, risk_calculations, config_versions, strategy_versions, performance_snapshots, paper_cash_ledger_entries
+    stop_modifications, risk_calculations, config_versions, strategy_versions, performance_snapshots, paper_cash_ledger_entries,
+    local_notifications
     RESTART IDENTITY CASCADE`);
   await query(`INSERT INTO users (username, display_name, role) VALUES ('operator','Operator','operator')`);
   await query(`INSERT INTO risk_limits (profile) VALUES ('default')`);
@@ -217,7 +220,7 @@ test('Risk engine: per-trade risk budget, emergency lock persistence and hard ce
   assert.equal(limits.max_trades_per_day, 1);
   assert.equal(limits.risk_budget, 390);
   assert.equal(limits.trailing_mode, 'fixed_pct');
-  assert.equal(limits.allow_reentry_after_stop, false);
+  assert.equal(limits.allow_reentry_after_stop, true);
 
   const rejected = buildPositionPlan({ limits, entryPremium: 90, lotSize: 65, mode: 'paper' });
   assert.equal(rejected.ok, false);
@@ -239,7 +242,10 @@ test('Risk engine: per-trade risk budget, emergency lock persistence and hard ce
   await assert.rejects(() => updateRiskLimits({ max_trades_per_day: 9 }), /hard limit/);
   await assert.rejects(() => updateRiskLimits({ max_daily_loss_pct: 25 }), /hard risk limit/);
   await assert.rejects(() => updateRiskLimits({ risk_per_trade_pct: 12 }), /hard risk limit/);
-  await assert.rejects(() => updateRiskLimits({ allow_reentry_after_stop: true }), /cannot be enabled/);
+  const reentryOff = await updateRiskLimits({ allow_reentry_after_stop: false });
+  assert.equal(reentryOff.allow_reentry_after_stop, false);
+  const reentryOn = await updateRiskLimits({ allow_reentry_after_stop: true });
+  assert.equal(reentryOn.allow_reentry_after_stop, true);
 
   await logRiskCalculation({ mode: 'paper', decisionId: null, allowed: false, reasons: ['test'], inputs: {}, result: {} });
   const logged = await query(`SELECT count(*)::int AS count FROM risk_calculations`);
@@ -267,10 +273,14 @@ test('Risk engine: daily loss uses realised + unrealised P&L + charges', async (
   assert.ok(gate.reasons.some((r) => /Daily loss limit/i.test(r)));
 });
 
-test('Risk engine: stop-exit re-entry block and stop-modification history', async () => {
+test('Risk engine: stop-exit re-entry is allowed as a second trade within the daily cap', async () => {
   await resetDb();
+  await updateRiskLimits({ max_trades_per_day: 2 });
   const now = new Date('2026-12-16T05:00:00.000Z');
+  const day = todayIst(now);
   const limits = await computeRiskLimits();
+  assert.equal(limits.max_trades_per_day, 2);
+  assert.equal(limits.allow_reentry_after_stop, true);
   const plan = buildPositionPlan({ limits, entryPremium: 20, lotSize: 65, mode: 'paper' });
   const decision = await insertDecision(now);
   const opened = await placePaperEntry({ decision, contract: TEST_CONTRACT, entryPrice: 20, plan, reason: 'test entry', now });
@@ -290,16 +300,19 @@ test('Risk engine: stop-exit re-entry block and stop-modification history', asyn
   assert.equal(Number(history.rows[0].new_stop), 25.5);
   assert.ok(Number(history.rows[0].new_stop) >= Number(position.initial_stop_loss));
 
-  // Close with STOP_LOSS and confirm re-entry is blocked and persisted.
+  // Close with STOP_LOSS. Re-entry is allowed, so the second daily trade slot stays open.
   await query(`UPDATE positions SET status = 'CLOSED', exit_reason = 'STOP_LOSS' WHERE id = $1`, [opened.position.id]);
-  await import('../src/services/risk.service.js').then((m) => m.recordTradeClosed({
-    day: todayIst(), mode: 'paper', netPnl: -300, grossPnl: -250, charges: 50, tradeId: opened.position.id, exitReason: 'STOP_LOSS',
-  }));
-  const state = await getRiskState(todayIst(), 'paper');
-  assert.equal(state.reentry_blocked, true);
+  await recordTradeClosed({
+    day, mode: 'paper', netPnl: -300, grossPnl: -250, charges: 50, tradeId: opened.position.id, exitReason: 'STOP_LOSS',
+  });
+  const state = await getRiskState(day, 'paper');
+  assert.equal(state.reentry_blocked, false);
   assert.equal(state.last_exit_reason, 'STOP_LOSS');
-  const gate = await evaluateEntryGate({ mode: 'paper' });
-  assert.ok(gate.reasons.some((r) => /Re-entry after STOP_LOSS/i.test(r)));
+  assert.equal(state.trades_opened, 1);
+  const gate = await evaluateEntryGate({ mode: 'paper', now });
+  assert.equal(gate.allowed, true);
+  assert.ok(!gate.reasons.some((r) => /Re-entry after STOP_LOSS/i.test(r)));
+  assert.ok(gate.checks.some((c) => c.key === 'daily_trade_cap' && c.status === 'PASS'));
 });
 
 test('Performance intelligence computes after-cost metrics, MFE/MAE fields and weaknesses', async () => {
@@ -322,6 +335,142 @@ test('Performance intelligence computes after-cost metrics, MFE/MAE fields and w
   assert.ok(perf.snapshot_id > 0);
   const snapshot = await query(`SELECT count(*)::int AS count FROM performance_snapshots`);
   assert.equal(snapshot.rows[0].count, 1);
+});
+
+// ---- Contract-selection rules through scanSide (stored data + live quote) ----
+
+async function insertOptionSeries(token, candles) {
+  for (const c of candles) {
+    await query(
+      `INSERT INTO candles (instrument_token, interval, ts, open, high, low, close, volume, source, is_complete)
+       VALUES ($1,'FIVE_MINUTE',$2,$3,$4,$5,$6,$7,'angel_one',true)`,
+      [token, c.ts, c.open, c.high, c.low, c.close, c.volume],
+    );
+  }
+}
+
+function selectionRiskLimits(overrides = {}) {
+  return {
+    capital: 20000,
+    max_capital_per_trade: 20000,
+    max_daily_loss: 2000,
+    risk_budget: 2000,
+    risk_per_trade_pct: 10,
+    stop_loss_pct: 10,
+    stop_atr_multiplier: 0,
+    stop_atr_max_pct: 20,
+    stop_confirm_buffer_pct: 2,
+    target_pct: 40,
+    trail_activation_pct: 10,
+    trailing_stop_pct: 25,
+    trailing_mode: 'ratchet',
+    slippage_pct: 0.25,
+    entry_spike_atr_multiple: 2,
+    entry_spike_pullback_pct: 3,
+    ...overrides,
+  };
+}
+
+function freshOptionQuote(token, ask, ltp, now) {
+  return processTick({
+    instrumentToken: token, ltp, bid: ask - 0.5, ask, volume: 50000, openInterest: 100000,
+    exchangeTimestamp: now.toISOString(), receivedTimestamp: now.toISOString(), source: 'test',
+  });
+}
+
+const SELECTION_NIFTY = { direction: 'bullish', direction_scores: { CE: 80, PE: 20 }, families: [] };
+
+async function seedTwoCeContracts(now) {
+  await query(
+    `INSERT INTO instruments (instrument_token, exchange, segment, symbol, name, instrument_type, strike, option_type, lot_size)
+     VALUES (5002,'NSE','NSE-FO','NIFTY2612224150CE','NIFTY','OPTIDX',24150,'CE',65)`,
+  );
+  // Expensive top-ranked contract (ATM) and a cheaper lower-ranked strike.
+  await insertOptionSeries(5001, makeCandles({ count: 50, start: 80, step: 1, direction: 'up', startTime: now.getTime() - 50 * 300_000 }));
+  await insertOptionSeries(5002, makeCandles({ count: 50, start: 15, step: 0.5, direction: 'up', startTime: now.getTime() - 50 * 300_000 }));
+  freshOptionQuote(5001, 130, 130, now);
+  freshOptionQuote(5002, 40, 40, now);
+  return [
+    { instrument_token: 5001, symbol: 'NIFTY2612224000CE', expiry: '2026-12-22', strike: 24000, option_type: 'CE', lot_size: 65 },
+    { instrument_token: 5002, symbol: 'NIFTY2612224150CE', expiry: '2026-12-22', strike: 24150, option_type: 'CE', lot_size: 65 },
+  ];
+}
+
+test('scanSide: no cheap-strike fallback when the top setup exceeds the risk budget', async () => {
+  await resetDb();
+  clearLiveState();
+  const now = new Date('2026-12-16T06:00:00.000Z');
+  const contracts = await seedTwoCeContracts(now);
+  const scan = await scanSide({
+    side: 'CE', contracts, expiry: '2026-12-22', spot: 24000, capital: 20000,
+    niftyAnalysis: SELECTION_NIFTY, now,
+    riskLimits: selectionRiskLimits({ risk_budget: 600, risk_per_trade_pct: 6 }),
+  });
+  const top = scan.contracts.find((c) => c.instrument_token === 5001);
+  const cheap = scan.contracts.find((c) => c.instrument_token === 5002);
+  // Both setups are technically valid, and the cheap strike would fit the budget.
+  assert.equal(top.technical_ok, true);
+  assert.equal(cheap.technical_ok, true);
+  assert.equal(top.affordability_ok, true);
+  assert.equal(cheap.affordability_ok, true);
+  assert.equal(top.risk_fit, false);
+  assert.equal(cheap.risk_fit, true);
+  // The top setup is not swapped for the cheaper strike.
+  assert.equal(scan.selection.status, 'NO_ELIGIBLE_CONTRACT');
+  assert.equal(scan.selection.symbol, null);
+  assert.match(scan.selection.reason, /Best setup NIFTY2612224000CE exceeds the risk budget/);
+  clearLiveState();
+});
+
+test('scanSide: unaffordable top setup blocks selection instead of using a cheaper strike', async () => {
+  await resetDb();
+  clearLiveState();
+  const now = new Date('2026-12-16T06:00:00.000Z');
+  const contracts = await seedTwoCeContracts(now);
+  const scan = await scanSide({
+    side: 'CE', contracts, expiry: '2026-12-22', spot: 24000, capital: 7000,
+    niftyAnalysis: SELECTION_NIFTY, now,
+    riskLimits: selectionRiskLimits({ capital: 7000, max_capital_per_trade: 7000, risk_budget: 5000, risk_per_trade_pct: 10 }),
+  });
+  const top = scan.contracts.find((c) => c.instrument_token === 5001);
+  const cheap = scan.contracts.find((c) => c.instrument_token === 5002);
+  assert.equal(top.technical_ok, true);
+  assert.equal(cheap.technical_ok, true);
+  assert.equal(top.affordability_ok, false);
+  assert.equal(cheap.affordability_ok, true);
+  assert.equal(scan.selection.status, 'NO_ELIGIBLE_CONTRACT');
+  assert.equal(scan.selection.symbol, null);
+  assert.match(scan.selection.reason, /Best setup NIFTY2612224000CE is not affordable/);
+  clearLiveState();
+});
+
+test('scanSide: anti-spike rule blocks buying near the high of an impulse candle', async () => {
+  await resetDb();
+  clearLiveState();
+  const now = new Date('2026-12-16T06:00:00.000Z');
+  const startTime = now.getTime() - 60 * 300_000;
+  const candles = makeCandles({ count: 59, start: 42, step: 1, direction: 'up', startTime });
+  const lastTs = new Date(startTime + 59 * 300_000).toISOString();
+  // Wide impulse candle: range ~28.5 against an ATR near 4, close at the high.
+  candles.push({ ts: lastTs, open: 101, high: 129, low: 100.5, close: 128.6, volume: 5000 });
+  await insertOptionSeries(5001, candles);
+  freshOptionQuote(5001, 128.7, 128.7, now);
+  const scan = await scanSide({
+    side: 'CE',
+    contracts: [{ instrument_token: 5001, symbol: 'NIFTY2612224000CE', expiry: '2026-12-22', strike: 24000, option_type: 'CE', lot_size: 65 }],
+    expiry: '2026-12-22', spot: 24000, capital: 20000,
+    niftyAnalysis: SELECTION_NIFTY, now,
+    riskLimits: selectionRiskLimits({ risk_budget: 5000 }),
+  });
+  const row = scan.contracts[0];
+  assert.equal(row.entry_spike.spike, true);
+  assert.equal(row.entry_spike.ok, false);
+  assert.ok(row.entry_spike.range_atr_multiple >= 2);
+  assert.ok(row.blockers.some((r) => /pullback/i.test(r)));
+  assert.equal(row.execution_eligibility, 'FAIL');
+  assert.equal(scan.selection.status, 'NO_ELIGIBLE_CONTRACT');
+  assert.equal(scan.selection.symbol, null);
+  clearLiveState();
 });
 
 test('Trailing-stop comparison: out-of-sample split, charges, small-sample rejection and persistence', async () => {
