@@ -225,6 +225,17 @@ export async function getPositions({ apiKey, jwt, clientId }) {
   return payload.data ?? [];
 }
 
+export async function getRms({ apiKey, jwt, clientId }) {
+  const payload = await angelRequest('/rest/secure/angelbroking/user/v1/getRMS', {
+    method: 'GET',
+    apiKey,
+    jwt,
+    clientId,
+    limiter: limiters.auth,
+  });
+  return payload.data ?? payload;
+}
+
 export function limiterDiagnostics() {
   return Object.fromEntries(
     Object.entries(limiters).map(([name, limiter]) => [name, limiter.snapshot()]),

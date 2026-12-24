@@ -49,7 +49,7 @@ export default function Live() {
 
   const ready = status?.ready
   const executionEnabled = status?.enabled === true
-  const canSubmit = phrase === (status?.confirmation_phrase ?? 'LIVE TRADE')
+  const canSubmit = phrase.toUpperCase() === (status?.confirmation_phrase ?? 'LIVE TRADE').toUpperCase()
 
   return (
     <div className="page-block">

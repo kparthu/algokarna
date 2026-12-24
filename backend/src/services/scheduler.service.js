@@ -1,7 +1,7 @@
 import { config } from '../config.js';
-import { isMarketOpen } from '../lib/time.js';
+import { isMarketOpen, todayIst } from '../lib/time.js';
 import { logEvent } from './audit.service.js';
-import { startMarketTimers, startFeed, backfillMissingOptionCandles, feedState } from './market/market.service.js';
+import { startMarketTimers, startFeed, backfillMissingOptionCandles, repairRecentCandles, feedState } from './market/market.service.js';
 import { monitorPositions, reconcilePositions, getOpenPositions } from './execution/execution.service.js';
 import { runCycle, getAgentEnabled } from './agent/agent.service.js';
 import { brokerStatus, ensureSession } from './broker/broker.service.js';
@@ -67,11 +67,18 @@ async function backfillWorker() {
     const broker = await brokerStatus();
     if (broker.configured && broker.state !== 'connected') return;
     if (broker.state !== 'connected') return;
-    // Fetch up to 10 missing contracts per run. The historical limiter spaces
-    // requests 2.2s apart, so each run takes about 20s.
-    const result = await backfillMissingOptionCandles(10);
-    if (result.attempted && result.error) {
-      await logEvent('warn', 'market', 'Option candle backfill attempt failed.', { error: result.error });
+    // First repair buckets broken by a restart or feed gap, then backfill
+    // contracts with fewer than 40 history candles. The historical limiter
+    // spaces requests about 2s apart, so each run stays under 25 requests/min.
+    const repaired = await repairRecentCandles({ limit: 10 });
+    if (repaired.attempted && repaired.error) {
+      await logEvent('warn', 'market', 'Recent candle repair attempt failed.', { error: repaired.error });
+    }
+    if (!repaired.rateLimited) {
+      const result = await backfillMissingOptionCandles(3);
+      if (result.attempted && result.error) {
+        await logEvent('warn', 'market', 'Option candle backfill attempt failed.', { error: result.error });
+      }
     }
   } catch (error) {
     console.error('[scheduler] backfill error:', error.message);
@@ -83,12 +90,24 @@ async function backfillWorker() {
 async function bootstrapInstruments() {
   try {
     const row = await one(`SELECT count(*)::int AS count FROM instruments`);
-    if ((row?.count ?? 0) === 0) {
+    const current = await one(`SELECT expiry FROM expiries WHERE underlying = 'NIFTY' AND is_current = true LIMIT 1`);
+    const today = todayIst();
+    const expired = !current?.expiry || String(current.expiry).slice(0, 10) < today;
+    if ((row?.count ?? 0) === 0 || expired) {
       const result = await syncInstruments();
       await logEvent('info', 'market', 'Instrument master bootstrapped at startup.', result);
     }
   } catch (error) {
     await logEvent('warn', 'market', 'Instrument master bootstrap failed.', { error: error.message });
+  }
+}
+
+async function refreshInstruments() {
+  try {
+    const result = await syncInstruments();
+    await logEvent('info', 'market', 'Instrument master refreshed.', result);
+  } catch (error) {
+    await logEvent('warn', 'market', 'Instrument master refresh failed.', { error: error.message });
   }
 }
 
@@ -100,8 +119,9 @@ export function startSchedulers() {
   const monitorTimer = setInterval(() => { void monitorTick(); }, 5000);
   const supervisorTimer = setInterval(() => { void feedSupervisor(); }, 10_000);
   const backfillTimer = setInterval(() => { void backfillWorker(); }, 30_000);
-  for (const timer of [agentTimer, monitorTimer, supervisorTimer, backfillTimer]) timer.unref?.();
-  timers.push(agentTimer, monitorTimer, supervisorTimer, backfillTimer);
+  const instrumentTimer = setInterval(() => { void refreshInstruments(); }, 6 * 3600_000);
+  for (const timer of [agentTimer, monitorTimer, supervisorTimer, backfillTimer, instrumentTimer]) timer.unref?.();
+  timers.push(agentTimer, monitorTimer, supervisorTimer, backfillTimer, instrumentTimer);
   void reconcilePositions().catch(() => {});
   void logEvent('info', 'system', `Schedulers started (feed=${feedState()}).`);
 }

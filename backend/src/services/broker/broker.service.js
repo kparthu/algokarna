@@ -347,3 +347,49 @@ export async function brokerDiagnostics() {
 export async function recentSessions(limit = 20) {
   return many(`SELECT id, client_id, status, error, expires_at, last_connected_at, last_verified_at, created_at FROM broker_sessions ORDER BY id DESC LIMIT $1`, [limit]);
 }
+
+let liveFundsCache = { at: 0, data: null };
+
+export async function getLiveFunds({ force = false, cacheMs = 15_000 } = {}) {
+  if (!force && liveFundsCache.data && Date.now() - liveFundsCache.at < cacheMs) {
+    return liveFundsCache.data;
+  }
+  const session = await ensureSession();
+  if (!session) throw new Error('No Angel One session available.');
+  const data = await angel.getRms({
+    apiKey: session.apiKey,
+    jwt: session.jwt,
+    clientId: session.clientId,
+  });
+  liveFundsCache = { at: Date.now(), data };
+  return data;
+}
+
+const round2 = (value) => Math.round(Number(value) * 100) / 100;
+
+// Live balances from Angel One RMS. Configured capital is today's opening
+// balance (net minus today's M2M once), available is the RMS available cash
+// (which already reflects margin used by open positions).
+export function mapLiveAccountSnapshot(funds) {
+  const num = (value) => {
+    const parsed = Number(value);
+    return Number.isFinite(parsed) ? parsed : null;
+  };
+  const net = num(funds?.net);
+  const available = num(funds?.availablecash ?? funds?.availableCash ?? funds?.available_cash);
+  const realized = num(funds?.m2mrealized) ?? 0;
+  const unrealized = num(funds?.m2munrealized) ?? 0;
+  const opening = net == null ? null : round2(net - realized - unrealized);
+  return {
+    configured: opening,
+    available,
+    equity: net,
+    realized_today: realized,
+    unrealized_today: unrealized,
+  };
+}
+
+export async function getLiveAccountSnapshot({ force = false } = {}) {
+  const funds = await getLiveFunds({ force });
+  return mapLiveAccountSnapshot(funds);
+}

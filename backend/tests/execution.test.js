@@ -16,15 +16,21 @@ test('Scenario 18: broker order rejection is mapped explicitly and never treated
 });
 
 test('Live entries are refused while live trading is disabled by configuration', async () => {
-  assert.equal(config.liveTradingEnabled, false);
-  await assert.rejects(
-    () => placeLiveEntry({ decision: { id: 1 }, contract: {}, quantity: 1, entryPrice: 1, plan: {} }),
-    /Live trading is disabled/,
-  );
-  await assert.rejects(
-    () => import('../src/services/execution/execution.service.js').then((m) => m.setMode('live', 'LIVE TRADE')),
-    /Live trading is disabled/,
-  );
+  const previous = config.liveTradingEnabled;
+  config.liveTradingEnabled = false;
+  try {
+    assert.equal(config.liveTradingEnabled, false);
+    await assert.rejects(
+      () => placeLiveEntry({ decision: { id: 1 }, contract: {}, quantity: 1, entryPrice: 1, plan: {} }),
+      /Live trading is disabled/,
+    );
+    await assert.rejects(
+      () => import('../src/services/execution/execution.service.js').then((m) => m.setMode('live', 'LIVE TRADE')),
+      /Live trading is disabled/,
+    );
+  } finally {
+    config.liveTradingEnabled = previous;
+  }
 });
 
 test('Scenario 19: unavailable Ollama is reported offline, never faked', async () => {

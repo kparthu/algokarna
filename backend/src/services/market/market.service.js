@@ -1,6 +1,6 @@
 import { config } from '../../config.js';
 import { many, one, query } from '../../db.js';
-import { isMarketOpen, marketSessionState, todayIst } from '../../lib/time.js';
+import { isMarketOpen, marketSessionState, todayIst, bucketStart } from '../../lib/time.js';
 import { logEvent } from '../audit.service.js';
 import { angelFeed } from '../broker/angel.feed.js';
 import { brokerStatus } from '../broker/broker.service.js';
@@ -15,6 +15,8 @@ import {
   getLatestQuoteWithFreshness,
   flushExpiredCandles,
   getActiveBuilders,
+  saveBuildersSnapshot,
+  restoreBuilders,
 } from './tick.service.js';
 import {
   getStoredCandles,
@@ -33,6 +35,7 @@ const state = {
   lastQuoteSyncError: null,
   quotePollTimer: null,
   candleFlushTimer: null,
+  builderSaveTimer: null,
   quoteSyncInFlight: false,
   lastQuoteAttemptAt: 0,
 };
@@ -94,6 +97,8 @@ export async function syncLiveQuotes() {
 
 export function startMarketTimers() {
   if (state.quotePollTimer) return;
+  // Continue any 5-minute candle that was in progress before a restart.
+  void restoreBuilders();
   // REST quote polling keeps quotes and the live candle builder alive even when
   // the WebSocket stream is unavailable. Only real broker quotes are used.
   state.quotePollTimer = setInterval(() => {
@@ -105,13 +110,21 @@ export function startMarketTimers() {
     void flushExpiredCandles();
   }, 5000);
   state.candleFlushTimer.unref?.();
+  // Persist active builders every second so a restart does not break the bucket.
+  state.builderSaveTimer = setInterval(() => {
+    saveBuildersSnapshot();
+  }, 1000);
+  state.builderSaveTimer.unref?.();
 }
 
 export function stopMarketTimers() {
+  saveBuildersSnapshot();
   if (state.quotePollTimer) clearInterval(state.quotePollTimer);
   if (state.candleFlushTimer) clearInterval(state.candleFlushTimer);
+  if (state.builderSaveTimer) clearInterval(state.builderSaveTimer);
   state.quotePollTimer = null;
   state.candleFlushTimer = null;
+  state.builderSaveTimer = null;
 }
 
 export async function getMarketStatus() {
@@ -226,6 +239,65 @@ export async function getMarketsSummary() {
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const backfillAttemptedDay = new Map();
+const nextRepairAt = new Map();
+
+// The latest 5-minute bucket that should already be closed and stored.
+function latestClosedBucketStart(now = new Date()) {
+  const intervalMs = config.candleMinutes * 60_000;
+  return bucketStart(new Date(now.getTime() - intervalMs - 15_000), config.candleMinutes).getTime();
+}
+
+// A restart or a feed gap leaves the current bucket incomplete. Fetch genuine
+// candles from Angel One for the NIFTY spot and near-ATM option contracts and
+// replace those incomplete rows so the analysis is not blocked by stale data.
+export async function repairRecentCandles({ limit = 5, now = new Date() } = {}) {
+  const expiry = await getCurrentExpiry();
+  if (!expiry) return { attempted: 0, repaired: 0, error: null };
+  const contracts = await getOptionContracts(expiry);
+  const spotInst = await getNiftySpotInstrument();
+  const spot = getLatestQuoteWithFreshness(spotInst.instrument_token, now).quote?.ltp ?? null;
+  if (spot == null) return { attempted: 0, repaired: 0, error: 'NIFTY spot quote is unavailable.' };
+  const expectedLatest = latestClosedBucketStart(now);
+  // Only near-ATM strikes (within 2% of spot) can be traded from this range.
+  const near = contracts
+    .filter((contract) => {
+      const strike = Number(contract.strike);
+      return Number.isFinite(strike) && strike > 0 && (Math.abs(strike - spot) / spot) * 100 <= 2;
+    })
+    .sort((a, b) => Math.abs(Number(a.strike) - spot) - Math.abs(Number(b.strike) - spot))
+    .map((contract) => ({ token: contract.instrument_token, exchange: 'NFO', symbol: contract.symbol }));
+  const targets = [{ token: spotInst.instrument_token, exchange: 'NSE', symbol: 'NIFTY' }, ...near];
+  let attempted = 0;
+  let repaired = 0;
+  for (const target of targets) {
+    if (attempted >= limit) break;
+    const stats = await candleStats(target.token, config.candleInterval, config.optionCandleLookback);
+    const lastMs = stats.last_ts ? new Date(stats.last_ts).getTime() : 0;
+    if (lastMs >= expectedLatest) continue;
+    if (now.getTime() < (nextRepairAt.get(target.token) ?? 0)) continue;
+    const slot = limiters.historical.canRequest();
+    if (!slot.allowed) {
+      if (slot.waitMs > 15_000) {
+        return { attempted, repaired, error: `Historical rate limiter cooldown active for ${Math.ceil(slot.waitMs / 1000)}s.`, rateLimited: true };
+      }
+      await sleep(slot.waitMs + 100);
+    }
+    const result = await backfillCandles({
+      instrumentToken: target.token,
+      exchange: target.exchange,
+      interval: config.candleInterval,
+      days: 1,
+      symbol: target.symbol,
+    });
+    attempted += 1;
+    if (result.ok && result.inserted > 0) repaired += 1;
+    if (result.rateLimited) return { attempted, repaired, error: result.error, rateLimited: true };
+    // A liquid near-ATM contract repairs on the next run if a new gap appears.
+    // A contract with no new broker candle waits longer before another attempt.
+    nextRepairAt.set(target.token, now.getTime() + (result.ok && result.inserted > 0 ? 30_000 : 10 * 60_000));
+  }
+  return { attempted, repaired, error: null };
+}
 
 export async function backfillMissingOptionCandles(limit = 1) {
   const expiry = await getCurrentExpiry();
@@ -236,9 +308,18 @@ export async function backfillMissingOptionCandles(limit = 1) {
   // contracts that enter the trading shortlist first.
   const spotInst = await getNiftySpotInstrument();
   const spot = getLatestQuoteWithFreshness(spotInst.instrument_token).quote?.ltp ?? null;
-  const ordered = spot
-    ? [...contracts].sort((a, b) => Math.abs(a.strike - spot) - Math.abs(b.strike - spot))
+  // Only backfill strikes near spot (within 5%). Far strikes cannot be traded
+  // with the configured suitability filters, have almost no traded candles and
+  // would waste the historical rate budget.
+  const nearSpot = spot
+    ? contracts.filter((contract) => {
+      const strike = Number(contract.strike);
+      return Number.isFinite(strike) && strike > 0 && (Math.abs(strike - spot) / spot) * 100 <= 5;
+    })
     : contracts;
+  const ordered = spot
+    ? [...nearSpot].sort((a, b) => Math.abs(a.strike - spot) - Math.abs(b.strike - spot))
+    : nearSpot;
   let attempted = 0;
   for (const contract of ordered) {
     if (attempted >= limit) break;

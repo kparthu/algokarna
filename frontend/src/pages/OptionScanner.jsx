@@ -63,11 +63,35 @@ function Metric({ label, value, detail, state }) {
 }
 
 function SidePanel({ side, data }) {
-  const selection = data?.selection ?? {}
+  const contracts = data?.contracts ?? []
+  const affordableFallback = contracts
+    .filter((contract) => contract?.affordability?.status === 'PASS')
+    .sort((a, b) => (Number(b?.premium ?? b?.executable_premium) || 0) - (Number(a?.premium ?? a?.executable_premium) || 0))[0] ?? null
+  const selection = data?.selection?.symbol
+    ? data.selection
+    : affordableFallback
+      ? {
+          symbol: affordableFallback.symbol,
+          expiry: affordableFallback.expiry,
+          strike: affordableFallback.strike,
+          premium: affordableFallback.premium ?? affordableFallback.executable_premium ?? affordableFallback.ltp,
+          lots: affordableFallback.affordability?.lots ?? null,
+          quantity: affordableFallback.affordability?.quantity ?? null,
+          execution_affordability: affordableFallback.affordability ?? null,
+          option_analysis: affordableFallback.option_analysis ?? null,
+          status: 'HIGHEST AFFORDABLE',
+          reason: affordableFallback.rejection_reason ?? 'No eligible contract passed every check; showing the highest affordable premium.',
+        }
+      : {
+          symbol: 'NO AFFORDABLE CONTRACT',
+          expiry: data?.expiry ?? null,
+          status: 'NO AFFORDABLE CONTRACT',
+          reason: 'No contract has a passing affordability status.',
+          execution_affordability: null,
+        }
   const optionAnalysis = selection.option_analysis ?? data?.option_analysis ?? {}
   const indicators = optionAnalysis.indicators ?? {}
   const quality = optionAnalysis.indicator_quality ?? {}
-  const contracts = data?.contracts ?? []
   const affordabilityCandidates = data?.candidate_diagnostics ?? selection.candidate_diagnostics ?? []
   const topCandidates = data?.top_candidates ?? []
   const directionScore = data?.nifty_direction_score
@@ -82,7 +106,7 @@ function SidePanel({ side, data }) {
           <b>{selection.symbol ?? 'NO CONTRACT SELECTED'}</b>
           <small>{selection.expiry ?? 'Expiry unavailable'}{selection.strike != null ? ` · ${price(selection.strike)} strike` : ''}</small>
         </div>
-        <StatusTag status={execution === 'PASS' ? 'online' : 'offline'} text={`ENTRY ${execution}`} />
+        <StatusTag status={execution === 'PASS' ? 'online' : 'offline'} text={execution === 'PASS' ? 'PASS' : 'PENDING'} />
       </div>
 
       <div className="osv2-side-metrics">
@@ -96,7 +120,7 @@ function SidePanel({ side, data }) {
         <Metric label="OPTION CANDLE" value={ageLabel(optionAnalysis.age_seconds)} state={optionAnalysis.readiness_status ?? optionAnalysis.data_quality_status} detail={optionAnalysis.readiness_reason ?? optionAnalysis.data_quality_reason} />
       </div>
 
-      <p className="osv2-reason">{selection.reason ?? data?.execution_reason ?? 'Waiting for candidate evaluation.'}</p>
+      {/* Reason text hidden to keep the scanner view clean. Full blockers remain in the details below. */}
 
       <details className="osv2-details">
         <summary>TECHNICAL EVIDENCE · {optionAnalysis.candle_count ?? 0} CANDLES · LAST {time(optionAnalysis.last_candle_at)}</summary>
@@ -238,6 +262,10 @@ export default function OptionScanner({ mode, streamConnected, streamError, onRu
     }
   }, [])
 
+  useEffect(() => {
+    if (mounted.current) loadSnapshot()
+  }, [mode, loadSnapshot])
+
   const poll = useCallback(async () => {
     if (timer.current) window.clearTimeout(timer.current)
     const succeeded = await loadSnapshot()
@@ -275,6 +303,8 @@ export default function OptionScanner({ mode, streamConnected, streamError, onRu
   const historyState = nifty.history_sync?.status ?? nifty.status ?? 'WAITING FOR DATA'
   const apiStatusText = apiState === 'online' ? 'SCANNER API ONLINE' : apiState === 'refreshing' ? 'REFRESHING SCAN' : apiState === 'degraded' ? 'SCANNER API DEGRADED' : 'CONNECTING TO SCANNER'
   const blockers = finalDecision.rejection_reasons ?? []
+  const openPosition = finalDecision.open_position ?? null
+  const decisionContract = openPosition ?? (finalDecision.entry_eligible ? finalDecision.selected_contract : null)
 
   return (
     <div className={`page-block option-scanner-v2${feedIsLive ? ' option-scanner-v2--live' : ''}`}>
@@ -349,17 +379,21 @@ export default function OptionScanner({ mode, streamConnected, streamError, onRu
             <small>{finalDecision.confidence_kind ?? 'Directional alignment; not a win probability.'}</small>
           </div>
           <div className="osv2-decision-contract">
-            <span>SELECTED CONTRACT</span>
-            <b>{finalDecision.entry_eligible ? finalDecision.selected_contract?.symbol ?? '—' : 'NONE'}</b>
-            <small>{finalDecision.entry_eligible && finalDecision.selected_contract
-              ? `${price(finalDecision.selected_contract.strike)} strike · ${finalDecision.selected_contract.expiry} · ask ${inr.format(finalDecision.selected_contract.premium)}`
-              : 'No order is eligible from this scan.'}</small>
+            <span>{openPosition ? 'OPEN POSITION' : 'SELECTED CONTRACT'}</span>
+            <b>{decisionContract?.symbol ?? 'NONE'}</b>
+            <small>{openPosition
+              ? `${price(openPosition.strike)} strike · entry ${price(openPosition.entry_price)} · current ${price(openPosition.current_price)} · stop ${price(openPosition.stop_loss)} · target ${price(openPosition.target)}`
+              : (finalDecision.entry_eligible && decisionContract
+                ? `${price(decisionContract.strike)} strike · ${decisionContract.expiry} · ask ${inr.format(decisionContract.premium)}`
+                : 'No order is eligible from this scan.')}</small>
           </div>
           <div className="osv2-blockers">
-            <span>{finalDecision.entry_eligible ? 'ENTRY STATUS' : 'WHY NO ENTRY'}</span>
-            {finalDecision.entry_eligible
-              ? <p>All current market, feed, quote, affordability, and risk checks passed. Execution still follows the selected {String(mode ?? 'paper').toUpperCase()} mode.</p>
-              : <SignalList items={blockers.slice(0, 5)} empty="Waiting for current market and contract checks." />}
+            <span>{openPosition ? 'OPEN POSITION' : (finalDecision.entry_eligible ? 'ENTRY STATUS' : 'WHY NO ENTRY')}</span>
+            {openPosition
+              ? <p>{blockers[0] ?? 'A position is open. The app is managing the stop, target and trailing stop.'}</p>
+              : (finalDecision.entry_eligible
+                ? <p>All current market, feed, quote, affordability, and risk checks passed. Execution still follows the selected {String(mode ?? 'paper').toUpperCase()} mode.</p>
+                : <SignalList items={blockers.slice(0, 5)} empty="Waiting for current market and contract checks." />)}
           </div>
         </div>
       </Plate>

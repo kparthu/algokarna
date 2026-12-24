@@ -45,43 +45,23 @@ export function evaluateExitIntelligence({
   const target = position?.target == null ? Infinity : Number(position.target);
   const current = Number(price);
   const reasons = [];
-  let pendingStopReason = null;
 
-  // 1. Hard stop-loss / trailing stop (highest priority). A single wick below
-  // the stop does not exit when the latest completed 5-minute candle closed
-  // above the stop. A breach beyond the confirmation buffer still exits.
+  // 1. Hard stop-loss / trailing stop (highest priority).
   if (Number.isFinite(current) && effectiveStop > 0 && current <= effectiveStop) {
     const isTrailing = trail != null && trail >= initialStop;
-    const lastCandleClose = context?.lastCandleClose == null ? null : Number(context.lastCandleClose);
-    const confirmBufferPct = Math.max(0, Number(limits.stop_confirm_buffer_pct ?? 2));
-    let confirmed = true;
-    if (lastCandleClose != null && Number.isFinite(lastCandleClose)) {
-      const disasterStop = effectiveStop * (1 - confirmBufferPct / 100);
-      confirmed = lastCandleClose <= effectiveStop || current <= disasterStop;
-      if (!confirmed) {
-        pendingStopReason = `Price ${round(current)} is below stop ${round(effectiveStop)}, but the latest 5-minute close ${round(lastCandleClose)} is above it; waiting for close confirmation.`;
-      }
-    }
-    if (confirmed) {
-      return {
-        action: 'EXIT',
-        reason: isTrailing ? 'TRAILING_STOP' : 'STOP_LOSS',
-        priority: 'HARD_RISK',
-        effective_stop: round(effectiveStop),
-        reasons: [isTrailing
-          ? `Price ${round(current)} reached trailing stop ${round(effectiveStop)}.`
-          : `Price ${round(current)} reached initial stop ${round(effectiveStop)}.`],
-      };
-    }
+    return {
+      action: 'EXIT',
+      reason: isTrailing ? 'TRAILING_STOP' : 'STOP_LOSS',
+      priority: 'HARD_RISK',
+      effective_stop: round(effectiveStop),
+      reasons: [isTrailing
+        ? `Price ${round(current)} reached trailing stop ${round(effectiveStop)}.`
+        : `Price ${round(current)} reached initial stop ${round(effectiveStop)}.`],
+    };
   }
-  // 2. Target. When a trailing stop already protects profit, do not exit the
-  // whole position at the target. Keep the stop moving so a trend can run.
+  // 2. Target.
   if (Number.isFinite(current) && current >= target) {
-    const trailProtects = trail != null && trail >= entry;
-    if (!trailProtects) {
-      return { action: 'EXIT', reason: 'TARGET', priority: 'HARD_TARGET', effective_stop: round(effectiveStop), reasons: [`Price ${round(current)} reached target ${round(target)}.`] };
-    }
-    reasons.push(`Price ${round(current)} reached target ${round(target)}; trailing stop ${round(trail)} protects profit, so the position stays open.`);
+    return { action: 'EXIT', reason: 'TARGET', priority: 'HARD_TARGET', effective_stop: round(effectiveStop), reasons: [`Price ${round(current)} reached target ${round(target)}.`] };
   }
   // 3. Maximum holding duration.
   const held = holdingMinutes(position, now);
@@ -127,7 +107,6 @@ export function evaluateExitIntelligence({
     }
   }
 
-  if (pendingStopReason) reasons.unshift(pendingStopReason);
   return {
     action: 'HOLD',
     reason: null,

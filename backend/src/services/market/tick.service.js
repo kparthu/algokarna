@@ -1,4 +1,6 @@
-import { config } from '../../config.js';
+import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import path from 'node:path';
+import { config, BACKEND_DIR } from '../../config.js';
 import { query } from '../../db.js';
 import { bucketStart } from '../../lib/time.js';
 import { validateTick, validateCandle, classifyQuote } from './freshness.service.js';
@@ -11,6 +13,7 @@ const seenTicks = new Map(); // token -> last {ts, ltp, receivedMs}
 const tickQueue = [];
 const lastKnownQuotes = new Map(); // token -> newest quote ever seen
 let flushTimer = null;
+const BUILDERS_FILE = path.join(BACKEND_DIR, 'logs', 'live-candle-builders.json');
 
 export function normalizeTick(raw) {
   const received = raw.receivedTimestamp ? new Date(raw.receivedTimestamp) : new Date();
@@ -289,6 +292,70 @@ export function getActiveBuilders() {
     last_tick_at: builder.lastTickAt ?? null,
     complete: isBuilderComplete(builder),
   }));
+}
+
+// Save active builders so a restart inside a 5-minute bucket does not lose the
+// partial candle. The bucket completes from the saved state plus new ticks.
+export function saveBuildersSnapshot() {
+  try {
+    const data = [...builders.values()].map((builder) => ({
+      ...builder,
+      ts: builder.ts instanceof Date ? builder.ts.toISOString() : builder.ts,
+    }));
+    mkdirSync(path.dirname(BUILDERS_FILE), { recursive: true });
+    const tmp = `${BUILDERS_FILE}.tmp`;
+    writeFileSync(tmp, JSON.stringify(data));
+    renameSync(tmp, BUILDERS_FILE);
+  } catch (error) {
+    console.error('[candles] builder snapshot failed:', error.message);
+  }
+}
+
+// Restore builders after a restart. A builder for the current bucket continues
+// with new ticks. A finished bucket is finalized only when it has real ticks
+// from its start and end, so no candle is invented.
+export async function restoreBuilders(now = new Date()) {
+  let saved = [];
+  try {
+    saved = JSON.parse(readFileSync(BUILDERS_FILE, 'utf8'));
+    if (!Array.isArray(saved)) return 0;
+  } catch {
+    return 0;
+  }
+  const currentBucket = bucketStart(now, config.candleMinutes).getTime();
+  let restored = 0;
+  const ended = [];
+  for (const raw of saved) {
+    if (!raw || raw.instrumentToken == null || raw.ts == null) continue;
+    const ts = new Date(raw.ts);
+    if (!Number.isFinite(ts.getTime())) continue;
+    const bucketMs = ts.getTime();
+    if (bucketMs > currentBucket) continue;
+    const builder = {
+      instrumentToken: Number(raw.instrumentToken),
+      interval: raw.interval || config.candleInterval,
+      ts,
+      open: Number(raw.open),
+      high: Number(raw.high),
+      low: Number(raw.low),
+      close: Number(raw.close),
+      volume: Number(raw.volume) || 0,
+      openInterest: raw.openInterest == null ? null : Number(raw.openInterest),
+      source: 'live_ticks',
+      firstTickAt: raw.firstTickAt ?? null,
+      lastTickAt: raw.lastTickAt ?? null,
+    };
+    if (bucketMs === currentBucket) {
+      builders.set(`${builder.instrumentToken}:${builder.interval}`, builder);
+      restored += 1;
+    } else if (now.getTime() - bucketMs <= 60 * 60_000) {
+      ended.push(builder);
+    }
+  }
+  for (const builder of ended) {
+    await finalizeBuilder(builder).catch(() => {});
+  }
+  return restored;
 }
 
 export function clearLiveState() {

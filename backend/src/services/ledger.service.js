@@ -1,4 +1,5 @@
 import { many, query } from '../db.js';
+import { todayIst } from '../lib/time.js';
 import { getCapital } from './risk.service.js';
 import { getOpenPositions } from './execution/execution.service.js';
 
@@ -23,14 +24,13 @@ function istTime(value) {
   }).format(date);
 }
 
-export async function getPaperLedger() {
-  const [capital, cashEntries, trades, positions] = await Promise.all([
+async function computePaperLedgerTotals() {
+  const [capital, cashEntries, trades] = await Promise.all([
     getCapital(),
     many(`SELECT id, entry_date::text AS entry_date, type, amount, description, created_at
           FROM paper_cash_ledger_entries ORDER BY entry_date ASC, id ASC`),
     many(`SELECT id, symbol, option_type, quantity, net_pnl, outcome, exit_time, ts
           FROM trade_journal WHERE mode = 'paper' ORDER BY coalesce(exit_time, ts) ASC, id ASC`),
-    getOpenPositions('paper'),
   ]);
 
   const deposits = round(cashEntries.filter((row) => row.type === 'DEPOSIT').reduce((sum, row) => sum + Number(row.amount), 0));
@@ -38,6 +38,39 @@ export async function getPaperLedger() {
   const openingBalance = round(Number(capital) - deposits + withdrawals);
   const tradingPnl = round(trades.reduce((sum, row) => sum + Number(row.net_pnl ?? 0), 0));
   const ledgerBalance = round(openingBalance + tradingPnl + deposits - withdrawals);
+  return { capital, cashEntries, trades, deposits, withdrawals, openingBalance, tradingPnl, ledgerBalance };
+}
+
+export async function getPaperLedgerBalance() {
+  const { ledgerBalance } = await computePaperLedgerTotals();
+  return ledgerBalance;
+}
+
+// Paper account view: configured capital is today's opening balance plus
+// today's cash deposits and withdrawals (but before today's trading P&L).
+// Available is the current ledger balance before positions.
+export async function getPaperAccountSnapshot(day = todayIst()) {
+  const { cashEntries, trades, openingBalance, ledgerBalance } = await computePaperLedgerTotals();
+  const cashThroughToday = cashEntries
+    .filter((row) => String(row.entry_date).slice(0, 10) <= day)
+    .reduce((sum, row) => sum + (row.type === 'DEPOSIT' ? Number(row.amount) : -Number(row.amount)), 0);
+  const priorTrades = trades
+    .filter((row) => (istDate(row.exit_time ?? row.ts) ?? '') < day)
+    .reduce((sum, row) => sum + Number(row.net_pnl ?? 0), 0);
+  const configuredToday = round(openingBalance + cashThroughToday + priorTrades);
+  return {
+    configured: configuredToday,
+    available: ledgerBalance,
+    equity: ledgerBalance,
+    ledger_balance: ledgerBalance,
+  };
+}
+
+export async function getPaperLedger() {
+  const [{ capital, cashEntries, trades, deposits, withdrawals, openingBalance, tradingPnl, ledgerBalance }, positions] = await Promise.all([
+    computePaperLedgerTotals(),
+    getOpenPositions('paper'),
+  ]);
   const unrealizedPnl = round(positions.reduce((sum, position) => sum + Number(position.unrealised_pnl ?? 0), 0));
   const deployed = round(positions.reduce((sum, position) => sum + Number(position.entry_price ?? 0) * Number(position.quantity ?? 0), 0));
 

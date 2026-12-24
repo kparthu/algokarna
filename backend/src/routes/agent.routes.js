@@ -3,7 +3,7 @@ import { asyncRoute } from '../lib/errors.js';
 import { requireAuth, requireCsrf } from '../middleware/auth.js';
 import {
   getAgentStatus, getAgentConfig, agentConfigUpdate, runCycleManual, runCycle,
-  lastScannerSnapshot, analyseMarket,
+  lastScannerSnapshot, lastScannerSnapshotMode, clearScannerSnapshot, analyseMarket,
 } from '../services/agent/agent.service.js';
 import { setMode } from '../services/execution/execution.service.js';
 import { closePosition, getRecentDecisions } from '../services/execution/execution.service.js';
@@ -16,6 +16,9 @@ router.get('/status', requireAuth, asyncRoute(async (_req, res) => {
 }));
 
 router.get('/scanner', requireAuth, asyncRoute(async (_req, res) => {
+  const { getMode } = await import('../services/execution/execution.service.js');
+  const mode = await getMode();
+  if (lastScannerSnapshotMode() !== mode) clearScannerSnapshot();
   let scanner = lastScannerSnapshot();
   if (!scanner) {
     const analysis = await analyseMarket();

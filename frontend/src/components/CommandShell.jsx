@@ -316,7 +316,7 @@ function CommandBar({ summary, health, config, refresh, error, logout }) {
   }
 
   const confirmLive = async () => {
-    if (livePhrase.trim() !== 'LIVE TRADE') {
+    if (livePhrase.trim().toUpperCase() !== 'LIVE TRADE') {
       setModeError('Confirmation phrase did not match.')
       return
     }

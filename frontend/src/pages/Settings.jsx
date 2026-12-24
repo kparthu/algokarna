@@ -136,7 +136,7 @@ export default function Settings() {
   }
 
   const confirmLive = async () => {
-    if (livePhrase.trim() !== 'LIVE TRADE') {
+    if (livePhrase.trim().toUpperCase() !== 'LIVE TRADE') {
       setError('Confirmation phrase did not match.')
       return
     }

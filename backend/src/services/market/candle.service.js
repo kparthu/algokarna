@@ -88,10 +88,22 @@ export async function insertCandles(instrumentToken, interval, candles, source =
       skipped += 1;
       continue;
     }
+    // Broker history can replace an incomplete live candle (for example a
+    // bucket broken by a restart). Complete candles are never overwritten.
     const result = await query(
       `INSERT INTO candles (instrument_token, interval, ts, open, high, low, close, volume, open_interest, source, is_complete, quality_status)
        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,true,'VALID')
-       ON CONFLICT (instrument_token, interval, ts) DO NOTHING`,
+       ON CONFLICT (instrument_token, interval, ts) DO UPDATE SET
+         open = EXCLUDED.open,
+         high = EXCLUDED.high,
+         low = EXCLUDED.low,
+         close = EXCLUDED.close,
+         volume = EXCLUDED.volume,
+         open_interest = COALESCE(EXCLUDED.open_interest, candles.open_interest),
+         source = EXCLUDED.source,
+         is_complete = true,
+         quality_status = 'VALID'
+       WHERE candles.is_complete = false`,
       [
         normalized.instrumentToken, normalized.interval, normalized.ts.toISOString(),
         normalized.open, normalized.high, normalized.low, normalized.close,

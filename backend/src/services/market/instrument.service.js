@@ -152,8 +152,22 @@ export async function loadCache(force = false) {
   );
   const byToken = new Map();
   for (const row of rows) byToken.set(Number(row.instrument_token), row);
+  const today = todayIst();
   const expiryRow = await one(`SELECT expiry FROM expiries WHERE underlying = 'NIFTY' AND is_current = true LIMIT 1`);
-  const expiry = expiryRow?.expiry ? toDateString(expiryRow.expiry) : null;
+  let expiry = expiryRow?.expiry ? toDateString(expiryRow.expiry) : null;
+  if (!expiry || expiry < today) {
+    const next = await one(
+      `SELECT expiry FROM expiries WHERE underlying = 'NIFTY' AND expiry >= $1 ORDER BY expiry LIMIT 1`,
+      [today],
+    );
+    expiry = next?.expiry ? toDateString(next.expiry) : null;
+    if (expiry) {
+      await query(
+        `UPDATE expiries SET is_current = (expiry = $1), updated_at = now() WHERE underlying = 'NIFTY'`,
+        [expiry],
+      );
+    }
+  }
   const contracts = rows
     .filter((row) => row.instrument_type === 'OPTIDX' && (!expiry || toDateString(row.expiry) === expiry))
     .map(normalizeInstrument);
@@ -218,7 +232,10 @@ export async function getInstrument(token) {
 export async function getCurrentExpiry() {
   const loaded = await loadCache();
   if (loaded.expiry) return loaded.expiry;
-  const row = await one(`SELECT expiry FROM expiries WHERE underlying = 'NIFTY' AND is_current = true LIMIT 1`);
+  const row = await one(
+    `SELECT expiry FROM expiries WHERE underlying = 'NIFTY' AND expiry >= $1 ORDER BY expiry LIMIT 1`,
+    [todayIst()],
+  );
   return row ? toDateString(row.expiry) : null;
 }
 

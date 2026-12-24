@@ -99,7 +99,6 @@ function makeLimits(r) {
     slippage_pct: SLIP,
     stop_atr_multiplier: r.stopAtrMultiplier,
     stop_atr_max_pct: r.stopAtrMaxPct,
-    stop_confirm_buffer_pct: r.confirmBufferPct,
     breakeven_activation_pct: r.breakevenActivationPct,
     entry_spike_atr_multiple: r.spikeAtrMultiple,
     entry_spike_pullback_pct: r.spikePullbackPct,

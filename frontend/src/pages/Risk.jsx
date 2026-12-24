@@ -268,7 +268,7 @@ export default function Risk() {
                 Hard ceilings: max trades/day {form?.hard_ceilings?.max_trades_per_day}, daily loss {form?.hard_ceilings?.max_daily_loss_pct}%,
                 risk/trade {form?.hard_ceilings?.risk_per_trade_pct}%, stop {form?.hard_ceilings?.stop_loss_pct}%, trailing {form?.hard_ceilings?.trailing_stop_pct}%.
                 Re-entry after a stop exit is allowed within the daily trade cap. Stops use ATR when it fits the risk budget, else the fixed stop.
-                A stop needs a 5-minute close below it or a 2% breach. Breakeven arms at +{form?.breakeven_activation_pct ?? 8}%; trailing starts at +{form?.trail_activation_pct ?? 10}% and protects profit after target.
+                A stop exits when price reaches it. Breakeven is optional at +{form?.breakeven_activation_pct ?? 8}%; trailing starts at +{form?.trail_activation_pct ?? 10}% and protects profit. Set breakeven to 0 to disable it.
               </p>
             </>
           )}

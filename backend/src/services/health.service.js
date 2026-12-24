@@ -74,7 +74,7 @@ export async function getGuards() {
   const mode = await getMode();
   const liveArmed = await getLiveArmedForHealth();
   const broker = await brokerStatus();
-  const limits = await computeRiskLimits();
+  const limits = await computeRiskLimits(mode);
   const state = await getRiskState(todayIst(), mode);
   const emergency = await getEmergencyLock();
   return {
@@ -113,18 +113,20 @@ export async function getSchedulerStatus() {
 
 export async function getDashboardSummary() {
   const mode = await getMode();
-  const limits = await computeRiskLimits();
   const state = await getRiskState(todayIst(), mode);
+  const limits = state.limits;
   const positions = await getOpenPositions(mode);
   const unrealised = positions.reduce((sum, p) => sum + (p.unrealised_pnl ?? 0), 0);
   const deployed = positions.reduce((sum, p) => sum + Number(p.entry_price) * Number(p.quantity), 0);
-  const equity = limits.capital + Number(state.realised_pnl ?? 0) + unrealised;
+  const accountEquity = Number(state.equity ?? (limits.capital + Number(state.realised_pnl ?? 0)));
+  const equity = mode === 'live' ? accountEquity : accountEquity + unrealised;
+  const availableCash = Number(state.available_capital ?? (accountEquity - deployed));
   return {
     mode,
     paper_account: {
-      starting_capital: limits.capital,
+      starting_capital: Math.round(limits.capital * 100) / 100,
       equity: Math.round(equity * 100) / 100,
-      available_cash: Math.round((limits.capital + Number(state.realised_pnl ?? 0) - deployed) * 100) / 100,
+      available_cash: Math.round(availableCash * 100) / 100,
     },
     risk: {
       max_daily_loss: limits.max_daily_loss,
@@ -207,19 +209,24 @@ export async function getScanSnapshot() {
   const pe = scanner.contracts.PE;
   const ceRows = ce?.contracts ?? [];
   const peRows = pe?.contracts ?? [];
-  const coveredCe = ceRows.filter((row) => (row.analysis?.candle_count ?? 0) >= config.optionCandleLookback).length;
-  const coveredPe = peRows.filter((row) => (row.analysis?.candle_count ?? 0) >= config.optionCandleLookback).length;
-  const requiredCe = ceRows.length;
-  const requiredPe = peRows.length;
-  const ceShortlist = ce?.top_candidates ?? [];
-  const peShortlist = pe?.top_candidates ?? [];
-  const shortlistCoveredCe = ceShortlist.filter((row) => (row.analysis?.candle_count ?? 0) >= config.optionCandleLookback).length;
-  const shortlistCoveredPe = peShortlist.filter((row) => (row.analysis?.candle_count ?? 0) >= config.optionCandleLookback).length;
-  const shortlistReady = ceShortlist.length > 0 && peShortlist.length > 0
-    && shortlistCoveredCe === ceShortlist.length && shortlistCoveredPe === peShortlist.length;
+  const lookback = config.optionCandleLookback;
+  // Candle coverage is checked for the tradable range only: contracts that fit
+  // the available capital in one lot and pass the strike suitability filter.
+  // Far strikes outside this range cannot be traded, so their data does not
+  // block readiness.
+  const inTradableRange = (row) => row.affordability?.status === 'PASS' && row.strike_suitability?.ok === true;
+  const ceRelevant = ceRows.filter(inTradableRange);
+  const peRelevant = peRows.filter(inTradableRange);
+  const hasCandles = (row) => (row.analysis?.candle_count ?? 0) >= lookback;
+  const coveredCe = ceRelevant.filter(hasCandles).length;
+  const coveredPe = peRelevant.filter(hasCandles).length;
+  const requiredCe = ceRelevant.length;
+  const requiredPe = peRelevant.length;
+  const coverageReady = requiredCe > 0 && requiredPe > 0 && coveredCe === requiredCe && coveredPe === requiredPe;
+  const coverageStatus = coverageReady ? 'PASS' : (requiredCe + requiredPe === 0 ? 'PENDING' : 'FAIL');
 
   const finalDecision = scanner.final_decision ?? { decision: 'NO_TRADE', entry_eligible: false, rejection_reasons: ['Analysis is unavailable.'] };
-  const finalStatus = finalDecision.entry_eligible === true ? 'READY' : (finalDecision.status === 'NO ELIGIBLE CONTRACT' && scanner.signal?.final_decision === 'NO_TRADE' ? 'NO SIGNAL' : 'BLOCKED');
+  const finalStatus = finalDecision.entry_eligible === true ? 'READY' : (finalDecision.status === 'POSITION OPEN' ? 'PENDING' : (finalDecision.status === 'NO ELIGIBLE CONTRACT' && scanner.signal?.final_decision === 'NO_TRADE' ? 'NO SIGNAL' : 'BLOCKED'));
   const quality = scanner.trade_quality ?? null;
   const qualityTotal = quality?.total != null && Number.isFinite(Number(quality.total)) ? Number(quality.total) : null;
   const qualityMin = Number(limits.quality_min_score ?? 55);
@@ -245,11 +252,11 @@ export async function getScanSnapshot() {
     { component: 'WebSocket connection', status: feed.connected ? 'PASS' : 'FAIL', details: feed.connected ? `Connected with ${feed.subscribed_option_tokens} option tokens.` : (feed.last_error || 'Feed is not connected.') },
     { component: 'NIFTY live quote', status: spotLive.freshness.status === 'FRESH' ? 'PASS' : 'FAIL', details: spotLive.quote ? `Spot ${spotLive.quote.ltp}; ${spotLive.freshness.status} (${spotLive.freshness.ageSeconds}s).` : 'No live NIFTY quote.' },
     { component: 'NIFTY candles', status: scanner.nifty_analysis?.status === 'READY' ? 'PASS' : 'FAIL', details: `${scanner.nifty_analysis?.candle_count ?? 0}/${config.niftyCandleLookback} completed 5-minute candles.` },
-    { component: 'Option candles', status: shortlistReady ? 'PASS' : 'FAIL', details: `Shortlist: ${shortlistCoveredCe}/${ceShortlist.length} CE and ${shortlistCoveredPe}/${peShortlist.length} PE contracts have ${config.optionCandleLookback} candles. All contracts: ${coveredCe}/${requiredCe} CE, ${coveredPe}/${requiredPe} PE.` },
-    { component: 'Option indicators', status: shortlistReady ? 'PASS' : 'FAIL', details: `${shortlistCoveredCe + shortlistCoveredPe} shortlisted contract(s) have ${config.optionCandleLookback} candles for indicators; ${coveredCe + coveredPe} contract(s) across the chain.` },
+    { component: 'Option candles', status: coverageStatus, details: `Tradable range: ${coveredCe}/${requiredCe} CE and ${coveredPe}/${requiredPe} PE contracts have ${lookback} completed 5-minute candles. Far strikes outside the affordable suitable range are not required (${ceRows.length} CE / ${peRows.length} PE scanned).` },
+    { component: 'Option indicators', status: coverageStatus, details: `${coveredCe + coveredPe} of ${requiredCe + requiredPe} tradable-range contract(s) have ${lookback} candles for indicators; ${ceRows.length + peRows.length} contracts scanned across the chain.` },
     { component: 'Affordability', status: (ce?.affordable_contract_count ?? 0) + (pe?.affordable_contract_count ?? 0) > 0 ? 'PASS' : 'FAIL', details: `${ce?.affordable_contract_count ?? 0} CE / ${pe?.affordable_contract_count ?? 0} PE affordable with ₹${limits.capital}.` },
     { component: 'Risk control', status: gateAllowed(riskState, limits) ? 'PASS' : 'FAIL', details: gateAllowed(riskState, limits) ? `Risk gate allows a new entry. Trades today ${riskState.trades_opened}/${limits.max_trades_per_day}; capital ₹${limits.capital}.` : (riskState.halted ? `Trading is halted: ${riskState.halt_reason || 'risk halt'}.` : (Number(riskState.trades_opened) >= limits.max_trades_per_day ? `Maximum trades per day reached (${riskState.trades_opened}/${limits.max_trades_per_day}).` : `Consecutive-loss limit reached (${riskState.consecutive_losses}/${limits.max_consecutive_losses}).`)) },
-    { component: 'Historical backfill', status: shortlistReady ? 'PASS' : 'PENDING', details: `${coveredCe + coveredPe} of ${requiredCe + requiredPe} contracts have ${config.optionCandleLookback} candles; shortlist ${shortlistCoveredCe + shortlistCoveredPe}/${ceShortlist.length + peShortlist.length} ready.` },
+    { component: 'Historical backfill', status: coverageStatus === 'PASS' ? 'PASS' : 'PENDING', details: `${coveredCe + coveredPe} of ${requiredCe + requiredPe} tradable-range contracts have ${lookback} candles.` },
     { component: 'Historical rate limiter', status: 'PASS', details: 'No cooldown active.' },
     { component: 'Trade quality score', status: qualityStatus, details: qualityDetails },
     { component: 'Market condition', status: conditionStatus, details: conditionDetails },
@@ -258,7 +265,7 @@ export async function getScanSnapshot() {
     { component: 'Rejection reason', status: rejectionRowStatus, details: rejectionDetails },
   ];
 
-  const indicatorDiagnostics = [...ceRows, ...peRows].map((row) => ({
+  const indicatorDiagnostics = [...ceRelevant, ...peRelevant].map((row) => ({
     instrument_token: row.instrument_token,
     symbol: row.symbol,
     option_type: row.option_type,
@@ -282,8 +289,8 @@ export async function getScanSnapshot() {
     max_consecutive_losses: limits.max_consecutive_losses,
     rows,
     option_candle_coverage: {
-      CE: { covered: coveredCe, required: requiredCe, missing_symbols: ceRows.filter((row) => (row.analysis?.candle_count ?? 0) < config.optionCandleLookback).map((row) => row.symbol) },
-      PE: { covered: coveredPe, required: requiredPe, missing_symbols: peRows.filter((row) => (row.analysis?.candle_count ?? 0) < config.optionCandleLookback).map((row) => row.symbol) },
+      CE: { covered: coveredCe, required: requiredCe, missing_symbols: ceRelevant.filter((row) => !hasCandles(row)).map((row) => row.symbol) },
+      PE: { covered: coveredPe, required: requiredPe, missing_symbols: peRelevant.filter((row) => !hasCandles(row)).map((row) => row.symbol) },
     },
     decision_diagnostics: {
       final_decision: finalDecision,

@@ -9,7 +9,7 @@ import { angelFeed } from '../broker/angel.feed.js';
 import { brokerStatus } from '../broker/broker.service.js';
 import { analyzeUnderlying } from '../analysis/regime.service.js';
 import { generateSignal } from '../analysis/signal.service.js';
-import { scanSide, selectFinalSide } from '../analysis/selection.service.js';
+import { scanSide, selectFinalSide, buildRejectionReasonList } from '../analysis/selection.service.js';
 import { analyzeOptionPremium, classifyMarketCondition } from '../analysis/marketAnalysis.service.js';
 import { computeTradeQualityScore, getQualityWeights } from '../analysis/qualityScore.service.js';
 import { computeRiskLimits, evaluateEntryGate, buildPositionPlan, getRiskState, computeDailyPnl, getEmergencyLock, logRiskCalculation, remainingDailyLossBudget } from '../risk.service.js';
@@ -19,6 +19,7 @@ import {
 import { recentEvents } from '../audit.service.js';
 
 const state = {
+  lastSnapshotMode: null,
   lastCycleAt: null,
   lastCycleMs: null,
   lastSnapshot: null,
@@ -98,7 +99,7 @@ export async function analyseMarket({ now = new Date(), capital = null } = {}) {
   const gate = await evaluateEntryGate({ mode, now, openPositions: openPositions.length });
   const deployed = openPositions.reduce((sum, position) => sum + Number(position.entry_price) * Number(position.quantity), 0);
   const availableCapital = capital == null
-    ? Math.max(0, Number(gate.state.equity ?? gate.limits.capital) - deployed)
+    ? Math.max(0, Number(gate.state.available_capital ?? (Number(gate.state.equity ?? gate.limits.capital) - deployed)))
     : Number(capital);
   const maxCapitalPerTrade = gate.limits.max_capital_per_trade ?? null;
   const riskBlockers = gate.allowed ? [] : [...gate.reasons];
@@ -268,11 +269,14 @@ export async function analyseMarket({ now = new Date(), capital = null } = {}) {
           }
         : null,
       rejection_reasons: signal.final_decision === 'NO_TRADE'
-        ? [...new Set([
-            ...sideReasons,
-            ...riskBlockers,
-            ...signal.reasons.filter((reason) => !/contract data is unavailable/i.test(reason)),
-          ])]
+        ? buildRejectionReasonList({
+            direction: niftyAnalysis?.direction,
+            sideReasons,
+            otherReasons: [
+              ...riskBlockers,
+              ...signal.reasons.filter((reason) => !/contract data is unavailable/i.test(reason)),
+            ],
+          })
         : [],
     },
     signal,
@@ -317,6 +321,7 @@ export async function analyseMarket({ now = new Date(), capital = null } = {}) {
   };
 
   state.lastSnapshot = scanner;
+  state.lastSnapshotMode = await getMode();
   state.lastAnalysis = niftyAnalysis;
   state.lastSignal = signal;
   const withQuotes = { CE: ceFinalScan, PE: peFinalScan };
@@ -538,25 +543,56 @@ export async function runCycle({ execute = true, source = 'scheduler', now = new
       }
     }
 
-    // Update scanner final decision view with gate/risk results.
+    // Update scanner final decision view with gate/risk results. When a
+    // position is open, the view reports that open position and its exit
+    // levels instead of a misleading "no eligible contract" entry scan.
+    const activePositions = await getOpenPositions(mode);
+    const openPos = activePositions[0] ?? null;
+    const openView = openPos
+      ? {
+          id: openPos.id,
+          symbol: openPos.symbol,
+          instrument_token: openPos.instrument_token,
+          option_type: openPos.option_type,
+          strike: openPos.strike == null ? null : Number(openPos.strike),
+          expiry: openPos.expiry ? String(openPos.expiry).slice(0, 10) : null,
+          premium: openPos.current_price ?? openPos.entry_price,
+          entry_price: openPos.entry_price,
+          current_price: openPos.current_price ?? null,
+          stop_loss: openPos.effective_stop ?? openPos.stop_loss ?? null,
+          target: openPos.target ?? null,
+          trailing_stop: openPos.trailing_stop ?? null,
+          quantity: openPos.quantity,
+          unrealised_pnl: openPos.unrealised_pnl ?? null,
+          opened_at: openPos.opened_at,
+          mode: openPos.mode,
+        }
+      : null;
+    const openMessage = openView
+      ? `Position open: ${openView.symbol} · ${openView.quantity} qty · entry ₹${openView.entry_price} · current ₹${openView.current_price ?? '—'} · stop ₹${openView.stop_loss ?? '—'} · target ₹${openView.target ?? '—'}. No new entry while a position is open.`
+      : null;
     const entryEligible = Boolean(
       decisionStatus === 'proposed' || decisionStatus === 'executed' || (decisionStatus === 'executing' && chosen && gate.allowed && plan?.ok),
-    ) && mode === 'paper';
+    ) && mode === 'paper' && !openView;
     scanner.final_decision = {
       ...scanner.final_decision,
-      decision: decisionStatus === 'blocked' && decision !== 'NO_TRADE' ? 'NO_TRADE' : decision,
-      status: decisionStatus === 'blocked'
-        ? (isMarketOpen(now) ? 'NO ELIGIBLE CONTRACT' : 'MARKET CLOSED')
-        : 'ELIGIBLE',
+      decision: openView
+        ? 'POSITION_OPEN'
+        : (decisionStatus === 'blocked' && decision !== 'NO_TRADE' ? 'NO_TRADE' : decision),
+      status: openView
+        ? 'POSITION OPEN'
+        : (decisionStatus === 'blocked'
+          ? (isMarketOpen(now) ? 'NO ELIGIBLE CONTRACT' : 'MARKET CLOSED')
+          : 'ELIGIBLE'),
       entry_eligible: entryEligible,
-      rejection_reasons: decisionStatus === 'blocked' ? reasons : [],
-      execution_status: decisionStatus,
+      selected_contract: openView ?? (chosen ? scanner.final_decision.selected_contract : null),
+      open_position: openView,
+      rejection_reasons: openView ? [openMessage] : (decisionStatus === 'blocked' ? reasons : []),
+      execution_status: openView ? 'position_open' : decisionStatus,
     };
     scanner.signal = signal;
-    scanner.final_decision.selected_contract = chosen
-      ? scanner.final_decision.selected_contract
-      : null;
     state.lastSnapshot = scanner;
+    state.lastSnapshotMode = await getMode();
     state.lastCycleAt = new Date(now).toISOString();
     state.lastCycleMs = Date.now() - started;
     state.lastError = null;
@@ -661,9 +697,11 @@ export function computeAgentAlerts({
 
 export async function getAgentStatus() {
   const started = Date.now();
-  const [mode, enabled, liveArmed, broker, positions, decisions, riskState, events] = await Promise.all([
-    getMode(), getAgentEnabled(), getLiveArmed(), brokerStatus(), getOpenPositions('paper'), getRecentDecisions(25),
-    getRiskState(todayIst(), 'paper'), recentEvents(30),
+  const mode = await getMode();
+  const stateMode = mode === 'live' ? 'live' : 'paper';
+  const [enabled, liveArmed, broker, positions, decisions, riskState, events] = await Promise.all([
+    getAgentEnabled(), getLiveArmed(), brokerStatus(), getOpenPositions(stateMode), getRecentDecisions(25),
+    getRiskState(todayIst(), stateMode), recentEvents(30),
   ]);
   let scanner = state.lastSnapshot;
   if (!scanner) {
@@ -675,11 +713,18 @@ export async function getAgentStatus() {
     }
   }
   const riskRealised = Number(riskState.realised_pnl) || 0;
-  const dailyLoss = await computeDailyPnl({ mode: 'paper', state: riskState, limits: riskState.limits });
+  const dailyLoss = await computeDailyPnl({ mode: stateMode, state: riskState, limits: riskState.limits });
   const emergencyLock = await getEmergencyLock();
   const unrealised = positions.reduce((sum, p) => sum + (p.unrealised_pnl ?? 0), 0);
   const deployed = positions.reduce((sum, p) => sum + Number(p.entry_price) * Number(p.quantity), 0);
   const limits = riskState.limits;
+  const accountEquity = Number(riskState.equity ?? (limits.capital + riskRealised));
+  const accountAvailable = Number(riskState.available_capital ?? Math.max(0, accountEquity - deployed));
+  const capitalView = {
+    configured: limits.capital,
+    available: Math.round(accountAvailable * 100) / 100,
+    equity: Math.round((stateMode === 'live' ? accountEquity : accountEquity + unrealised) * 100) / 100,
+  };
   const spot = scanner?.spot ?? null;
   const marketOpen = isMarketOpen();
   const feed = angelFeed.status();
@@ -708,11 +753,7 @@ export async function getAgentStatus() {
     live_armed: liveArmed,
     paper_switch_pending: false,
     ai_live_filter_enabled: false,
-    capital: {
-      configured: limits.capital,
-      available: Math.round((limits.capital + riskRealised - deployed) * 100) / 100,
-      equity: Math.round((limits.capital + riskRealised + unrealised) * 100) / 100,
-    },
+    capital: capitalView,
     trades: {
       today: Number(riskState.trades_opened),
       max: limits.max_trades_per_day,
@@ -823,5 +864,14 @@ async function refreshQuotesForContracts(contracts) {
 
 export function lastScannerSnapshot() {
   return state.lastSnapshot;
+}
+
+export function lastScannerSnapshotMode() {
+  return state.lastSnapshotMode;
+}
+
+export function clearScannerSnapshot() {
+  state.lastSnapshot = null;
+  state.lastSnapshotMode = null;
 }
 

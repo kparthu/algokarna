@@ -89,8 +89,8 @@ export const config = {
   // the selected contract must fit the available capital in one lot.
   optionMinPremium: num(env.KARNA_OPTION_MIN_PREMIUM, 0),
   optionMaxPremium: num(env.KARNA_OPTION_MAX_PREMIUM, 0),
-  optionMaxOtmPct: num(env.KARNA_OPTION_MAX_OTM_PCT, 2),
-  optionMaxBreakevenMovePct: num(env.KARNA_OPTION_MAX_BREAKEVEN_MOVE_PCT, 2.5),
+  optionMaxOtmPct: num(env.KARNA_OPTION_MAX_OTM_PCT, 1),
+  optionMaxBreakevenMovePct: num(env.KARNA_OPTION_MAX_BREAKEVEN_MOVE_PCT, 2.0),
   optionMinDaysToExpiry: num(env.KARNA_OPTION_MIN_DAYS_TO_EXPIRY, 0),
   optionMinAbsDelta: num(env.KARNA_OPTION_MIN_ABS_DELTA, 0.25),
   optionMaxAbsDelta: num(env.KARNA_OPTION_MAX_ABS_DELTA, 0.85),
@@ -100,7 +100,6 @@ export const config = {
   // Risk-aware entry and exit rules (defaults; risk_limits is authoritative).
   stopAtrMultiplier: num(env.KARNA_STOP_ATR_MULTIPLIER, 1.5),
   stopAtrMaxPct: num(env.KARNA_STOP_ATR_MAX_PCT, 20),
-  stopConfirmBufferPct: num(env.KARNA_STOP_CONFIRM_BUFFER_PCT, 2),
   breakevenActivationPct: num(env.KARNA_BREAKEVEN_ACTIVATION_PCT, 8),
   entrySpikeAtrMultiple: num(env.KARNA_ENTRY_SPIKE_ATR_MULTIPLE, 2),
   entrySpikePullbackPct: num(env.KARNA_ENTRY_SPIKE_PULLBACK_PCT, 3),

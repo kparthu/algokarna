@@ -68,16 +68,17 @@ export const paperRouter = Router();
 
 paperRouter.get('/summary', requireAuth, asyncRoute(async (_req, res) => {
   const mode = 'paper';
-  const limits = await computeRiskLimits();
   const state = await getRiskState(todayIst(), mode);
+  const limits = state.limits;
   const positions = await getOpenPositions(mode);
   const deployed = positions.reduce((sum, p) => sum + Number(p.entry_price) * Number(p.quantity), 0);
   const unrealised = positions.reduce((sum, p) => sum + (p.unrealised_pnl ?? 0), 0);
+  const accountEquity = Number(state.equity ?? (limits.capital + Number(state.realised_pnl)));
   res.json({
     account: {
       starting_capital: limits.capital,
-      equity: Math.round((limits.capital + Number(state.realised_pnl) + unrealised) * 100) / 100,
-      available_cash: Math.round((limits.capital + Number(state.realised_pnl) - deployed) * 100) / 100,
+      equity: Math.round((accountEquity + unrealised) * 100) / 100,
+      available_cash: Math.round(Number(state.available_capital ?? (accountEquity - deployed)) * 100) / 100,
     },
     positions,
     state,

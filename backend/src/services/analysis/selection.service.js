@@ -546,11 +546,16 @@ export async function scanSide({
   }
 
   // Ranking only orders candidates. Eligibility is already fixed above.
+  // Rank by transparent quality score first, then premium. Affordability is an
+  // eligibility filter, not a ranking bonus, so a cheaper contract never wins
+  // over a higher-quality one merely because it costs less.
+  // Quality-first ranking. Premium is only a tie-breaker, never the primary key.
   const compareRows = (a, b) => (Number(b.combined_score) || 0) - (Number(a.combined_score) || 0)
     || (Number(b.suitability_score) || 0) - (Number(a.suitability_score) || 0)
-    || (Number(a.strike_suitability?.distance_from_atm_pct ?? Infinity) - Number(b.strike_suitability?.distance_from_atm_pct ?? Infinity))
     || (Number(b.contract_quality_score) || 0) - (Number(a.contract_quality_score) || 0)
     || (Number(b.option_technical_score) || 0) - (Number(a.option_technical_score) || 0)
+    || (Number(a.strike_suitability?.distance_from_atm_pct ?? Infinity) - (Number(b.strike_suitability?.distance_from_atm_pct ?? Infinity)))
+    || (Number(b.premium) || 0) - (Number(a.premium) || 0)
     || (Number(a.strike) || 0) - (Number(b.strike) || 0);
   rows.sort(compareRows);
 
@@ -562,22 +567,22 @@ export async function scanSide({
   // cannot afford are never offered, ranked or reported.
   const diagnosticRows = affordable.slice(0, 3);
   const diagnostics = diagnosticRows.map((row, index) => candidateDiagnostic(row, row.eligible_rank ?? index + 1));
-  // No cheap-strike fallback: the highest-ranked setup must itself be affordable
-  // and fit the risk budget. If not, this side waits instead of rotating to a
-  // lower-ranked strike only because it is cheaper.
-  const topTechnical = rows.find((row) => row.technical_ok) ?? null;
+  // Only affordable contracts are candidates. Choose the largest premium among
+  // setups that pass the technical checks and fit the per-trade risk budget.
+  // An unaffordable strike is never offered, chosen or reported.
+  const affordableTechnical = rows.filter((row) => row.technical_ok && row.affordability_ok);
+  const topTechnical = affordableTechnical.find((row) => row.risk_fit) ?? null;
+  const riskBlockedTechnical = affordableTechnical.find((row) => !row.risk_fit) ?? null;
   let best = null;
   let noSelectionReason = null;
   if (topTechnical) {
-    if (topTechnical.affordability_ok === false) {
-      noSelectionReason = `Best setup ${topTechnical.symbol} is not affordable: ${topTechnical.affordability?.reason ?? 'one lot does not fit the available capital.'}`;
-    } else if (!topTechnical.risk_fit) {
-      noSelectionReason = `Best setup ${topTechnical.symbol} exceeds the risk budget: ${topTechnical.risk_fit_reason ?? topTechnical.rejection_reason ?? 'one lot does not fit the risk budget.'}`;
-    } else if (topTechnical.execution_eligibility === 'PASS') {
+    if (topTechnical.execution_eligibility === 'PASS') {
       best = topTechnical;
     } else {
       noSelectionReason = `Best setup ${topTechnical.symbol} did not pass entry checks: ${topTechnical.blockers?.[0] ?? 'check failed.'}`;
     }
+  } else if (riskBlockedTechnical) {
+    noSelectionReason = `Best setup ${riskBlockedTechnical.symbol} exceeds the risk budget: ${riskBlockedTechnical.risk_fit_reason ?? riskBlockedTechnical.rejection_reason ?? 'one lot does not fit the risk budget.'}`;
   }
   const fallbackLotSize = sideContracts[0]?.lot_size ?? null;
   const executionAffordability = buildExecutionAffordability(best?.affordability ?? null, {
@@ -668,6 +673,27 @@ export async function scanSide({
     contracts: rows,
     calculated_at: new Date(now).toISOString(),
   };
+}
+
+// Build the final-decision rejection list. When NIFTY has a direction, the
+// matching option side is listed first (PE for bearish, CE for bullish). The
+// opposite side cannot be traded in that direction, so its momentum rejection
+// is omitted to keep the list clear.
+export function buildRejectionReasonList({ direction, sideReasons = [], otherReasons = [] }) {
+  const normalized = String(direction ?? 'neutral').toLowerCase();
+  const primarySide = normalized === 'bearish' ? 'PE' : normalized === 'bullish' ? 'CE' : null;
+  const oppositeSide = primarySide === 'PE' ? 'CE' : primarySide === 'CE' ? 'PE' : null;
+  const ordered = primarySide
+    ? [...sideReasons].sort((a, b) => Number(!String(a).startsWith(`${primarySide}:`)) - Number(!String(b).startsWith(`${primarySide}:`)))
+    : [...sideReasons];
+  const isOppositeMomentum = (reason) => {
+    if (!oppositeSide) return false;
+    const text = String(reason ?? '');
+    return /momentum/i.test(text)
+      && (text.startsWith(`${oppositeSide}:`) || text.startsWith(`${oppositeSide} blocked:`));
+  };
+  return [...new Set([...ordered, ...otherReasons].filter(Boolean))]
+    .filter((reason) => !isOppositeMomentum(reason));
 }
 
 export function selectFinalSide(ceScan, peScan) {

@@ -25,11 +25,15 @@ export const RISK_ENGINE_VERSION = 'risk-v2';
 
 const round2 = (value) => Math.round(Number(value) * 100) / 100;
 
-export async function getCapital() {
-  const row = await one(`SELECT value FROM app_settings WHERE key = 'trading_capital'`);
+export async function getCapital(mode = 'paper') {
+  const key = mode === 'live' ? 'trading_capital_live' : 'trading_capital';
+  const row = await one(`SELECT value FROM app_settings WHERE key = $1`, [key]);
   const value = row?.value;
   const parsed = Number(value);
-  return Number.isFinite(parsed) && parsed > 0 ? parsed : config.defaultStartingCapital;
+  if (Number.isFinite(parsed) && parsed > 0) return parsed;
+  // Fall back to the paper capital or the configured default.
+  if (mode === 'live') return getCapital('paper');
+  return config.defaultStartingCapital;
 }
 
 export async function setCapital(capital, actor = 'operator') {
@@ -45,6 +49,26 @@ export async function setCapital(capital, actor = 'operator') {
     [value],
   );
   await audit(actor, 'set_trading_capital', 'app_settings', 'trading_capital', { capital: value });
+  const { clearScannerSnapshot } = await import('./agent/agent.service.js');
+  clearScannerSnapshot();
+  return value;
+}
+
+export async function setLiveCapital(capital, actor = 'operator') {
+  const value = Number(capital);
+  if (!Number.isFinite(value) || value <= 0) {
+    const error = new Error('Live capital must be a positive number.');
+    error.status = 422;
+    throw error;
+  }
+  await query(
+    `INSERT INTO app_settings (key, value, updated_at) VALUES ('trading_capital_live', to_jsonb($1::numeric), now())
+     ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()`,
+    [value],
+  );
+  await audit(actor, 'set_live_trading_capital', 'app_settings', 'trading_capital_live', { capital: value });
+  const { clearScannerSnapshot } = await import('./agent/agent.service.js');
+  clearScannerSnapshot();
   return value;
 }
 
@@ -84,9 +108,35 @@ export async function getRiskLimitProfile() {
   return row;
 }
 
-export async function computeRiskLimits() {
+// Opening capital shown as configured capital: paper uses the ledger opening
+// balance including today's cash entries; live uses Angel One RMS.
+export async function getOpeningCapital(mode = 'paper', options = {}) {
+  let snapshot = options.accountSnapshot ?? null;
+  if (!snapshot) {
+    try {
+      if (mode === 'live') {
+        const { getLiveAccountSnapshot } = await import('./broker/broker.service.js');
+        snapshot = await getLiveAccountSnapshot();
+      } else {
+        const { getPaperAccountSnapshot } = await import('./ledger.service.js');
+        snapshot = await getPaperAccountSnapshot();
+      }
+    } catch {
+      snapshot = null;
+    }
+  }
+  if (snapshot?.configured != null && Number(snapshot.configured) > 0) {
+    return Number(snapshot.configured);
+  }
+  return getCapital(mode);
+}
+
+export async function computeRiskLimits(mode = 'paper', options = {}) {
+  const capitalPromise = options.openingCapital != null
+    ? Promise.resolve(Number(options.openingCapital))
+    : getOpeningCapital(mode, options);
   const [capital, profile, appTrades] = await Promise.all([
-    getCapital(),
+    capitalPromise,
     getRiskLimitProfile(),
     getMaxTradesPerDay(),
   ]);
@@ -112,7 +162,6 @@ export async function computeRiskLimits() {
     risk_budget: round2(pct(riskPerTradePct)),
     stop_atr_multiplier: Number(profile.stop_atr_multiplier ?? config.stopAtrMultiplier),
     stop_atr_max_pct: Number(profile.stop_atr_max_pct ?? config.stopAtrMaxPct),
-    stop_confirm_buffer_pct: Number(profile.stop_confirm_buffer_pct ?? config.stopConfirmBufferPct),
     breakeven_activation_pct: Number(profile.breakeven_activation_pct ?? config.breakevenActivationPct),
     entry_spike_atr_multiple: Number(profile.entry_spike_atr_multiple ?? config.entrySpikeAtrMultiple),
     entry_spike_pullback_pct: Number(profile.entry_spike_pullback_pct ?? config.entrySpikePullbackPct),
@@ -151,8 +200,7 @@ export async function updateRiskLimits(body, actor = 'operator') {
     risk_per_trade_pct: ['risk_per_trade_pct', 0.1, 100],
     stop_atr_multiplier: ['stop_atr_multiplier', 0, 5],
     stop_atr_max_pct: ['stop_atr_max_pct', 1, 45],
-    stop_confirm_buffer_pct: ['stop_confirm_buffer_pct', 0, 10],
-    breakeven_activation_pct: ['breakeven_activation_pct', 0.5, 50],
+    breakeven_activation_pct: ['breakeven_activation_pct', 0, 50],
     entry_spike_atr_multiple: ['entry_spike_atr_multiple', 0.5, 5],
     entry_spike_pullback_pct: ['entry_spike_pullback_pct', 0, 15],
     trailing_vol_multiplier: ['trailing_vol_multiplier', 0.5, 10],
@@ -225,16 +273,48 @@ export async function ensureRiskState(day = todayIst(), mode = 'paper') {
   return one(`SELECT * FROM risk_state WHERE day = $1 AND mode = $2`, [day, mode]);
 }
 
-export async function getRiskState(day = todayIst(), mode = 'paper') {
+export async function getRiskState(day = todayIst(), mode = 'paper', options = {}) {
   const state = await ensureRiskState(day, mode);
-  const capital = await getCapital();
-  const limits = await computeRiskLimits();
+  let snapshot = options.accountSnapshot ?? null;
+  if (!snapshot) {
+    try {
+      if (mode === 'live') {
+        const { getLiveAccountSnapshot } = await import('./broker/broker.service.js');
+        snapshot = await getLiveAccountSnapshot();
+      } else {
+        const { getPaperAccountSnapshot } = await import('./ledger.service.js');
+        snapshot = await getPaperAccountSnapshot();
+      }
+    } catch {
+      snapshot = null;
+    }
+  }
+  const opening = snapshot?.configured != null && Number(snapshot.configured) > 0
+    ? Number(snapshot.configured)
+    : await getCapital(mode);
+  const limits = await computeRiskLimits(mode, { openingCapital: opening });
+  const positions = await many(
+    `SELECT entry_price, quantity FROM positions WHERE mode = $1 AND status = 'OPEN'`,
+    [mode],
+  );
+  const deployed = positions.reduce((sum, p) => sum + Number(p.entry_price) * Number(p.quantity), 0);
+  let equity = Number(opening) + Number(state.realised_pnl);
+  let available = Math.max(0, round2(equity - deployed));
+  if (mode === 'live') {
+    if (snapshot?.equity != null) equity = snapshot.equity;
+    // RMS available cash already reflects open positions; do not subtract deployed again.
+    if (snapshot?.available != null) available = Math.max(0, round2(snapshot.available));
+  } else if (snapshot) {
+    if (snapshot.equity != null) equity = snapshot.equity;
+    if (snapshot.available != null) available = Math.max(0, round2(snapshot.available - deployed));
+  }
   return {
     ...state,
     realised_pnl: Number(state.realised_pnl),
     unrealised_pnl: Number(state.unrealised_pnl ?? 0),
     reentry_blocked: Boolean(state.reentry_blocked),
-    equity: Number(capital) + Number(state.realised_pnl),
+    equity,
+    available_capital: available,
     limits,
   };
 }
@@ -618,7 +698,7 @@ export async function riskExposure(mode = 'paper') {
   const gate = await evaluateEntryGate({ mode, openPositions: positions.length });
   const deployed = positions.reduce((sum, p) => sum + Number(p.entry_price) * Number(p.quantity), 0);
   const unrealised = positions.reduce((sum, p) => sum + (Number(p.current_price ?? p.entry_price) - Number(p.entry_price)) * Number(p.quantity), 0);
-  const equity = round2(Number(limits.capital) + Number(state.realised_pnl) + unrealised);
+  const equity = mode === 'live' ? round2(Number(state.equity)) : round2(Number(state.equity) + unrealised);
   const openRisk = positions.reduce((sum, p) => {
     const entry = Number(p.entry_price);
     const stop = Number(p.trailing_stop ?? p.stop_loss ?? entry);
@@ -703,6 +783,9 @@ export async function riskExposure(mode = 'paper') {
         condition_source: latestDecision.market_condition ? 'decision' : (liveCondition ? 'live_analysis' : null),
       }
     : null;
+  const accountCapital = limits.capital;
+  const accountEquityView = equity;
+  const accountAvailable = Math.max(0, round2(Number(state.available_capital ?? (equity - deployed))));
   return {
     mode,
     day,
@@ -719,11 +802,11 @@ export async function riskExposure(mode = 'paper') {
     open_positions: positions.length,
     positions: positionViews,
     capital_deployed: round2(deployed),
-    available_capital: Math.max(0, round2(equity - deployed)),
+    available_capital: accountAvailable,
     account: {
-      capital: limits.capital,
-      equity,
-      available_cash: Math.max(0, round2(equity - deployed)),
+      capital: accountCapital,
+      equity: accountEquityView,
+      available_cash: accountAvailable,
     },
     daily_pnl: daily,
     usage,
@@ -747,7 +830,6 @@ export async function riskLimitsPayload() {
       trail_activation_pct: Number(profile.trail_activation_pct),
       stop_atr_multiplier: Number(profile.stop_atr_multiplier ?? config.stopAtrMultiplier),
       stop_atr_max_pct: Number(profile.stop_atr_max_pct ?? config.stopAtrMaxPct),
-      stop_confirm_buffer_pct: Number(profile.stop_confirm_buffer_pct ?? config.stopConfirmBufferPct),
       breakeven_activation_pct: Number(profile.breakeven_activation_pct ?? config.breakevenActivationPct),
       entry_spike_atr_multiple: Number(profile.entry_spike_atr_multiple ?? config.entrySpikeAtrMultiple),
       entry_spike_pullback_pct: Number(profile.entry_spike_pullback_pct ?? config.entrySpikePullbackPct),

@@ -27,6 +27,8 @@ const { scanSide } = await import('../src/services/analysis/selection.service.js
 const { processTick, clearLiveState } = await import('../src/services/market/tick.service.js');
 const { todayIst } = await import('../src/lib/time.js');
 const { makeCandles } = await import('./helpers.js');
+const { config } = await import('../src/config.js');
+const { mapLiveAccountSnapshot } = await import('../src/services/broker/broker.service.js');
 
 async function resetDb() {
   await query(`TRUNCATE users, sessions, app_settings, broker_credentials, broker_sessions, instruments, expiries,
@@ -196,9 +198,15 @@ test('Training requires enough verified samples before a run is allowed', async 
 });
 
 test('Live mode cannot be enabled from the API when configuration disables it', async () => {
-  await assert.rejects(() => setMode('live', 'LIVE TRADE'), /disabled/);
-  const paper = await setMode('paper');
-  assert.equal(paper.mode, 'paper');
+  const previous = config.liveTradingEnabled;
+  config.liveTradingEnabled = false;
+  try {
+    await assert.rejects(() => setMode('live', 'LIVE TRADE'), /disabled/);
+    const paper = await setMode('paper');
+    assert.equal(paper.mode, 'paper');
+  } finally {
+    config.liveTradingEnabled = previous;
+  }
 });
 
 async function insertDecision(now, symbol = 'NIFTY2612224000CE') {
@@ -250,6 +258,31 @@ test('Risk engine: per-trade risk budget, emergency lock persistence and hard ce
   await logRiskCalculation({ mode: 'paper', decisionId: null, allowed: false, reasons: ['test'], inputs: {}, result: {} });
   const logged = await query(`SELECT count(*)::int AS count FROM risk_calculations`);
   assert.equal(logged.rows[0].count, 1);
+});
+
+test('Live opening balance from RMS is reused by risk limits and open positions are not subtracted twice', async () => {
+  await resetDb();
+  const snapshot = mapLiveAccountSnapshot({
+    net: '10000.00',
+    availablecash: '4000.00',
+    m2mrealized: '0.00',
+    m2munrealized: '0.00',
+  });
+  assert.equal(snapshot.configured, 10000);
+  assert.equal(snapshot.available, 4000);
+  assert.ok(snapshot.available < snapshot.configured, 'available cash is lower because open positions use margin');
+
+  // The open live position uses 3000 of margin. RMS available cash already reflects it.
+  await query(
+    `INSERT INTO positions (mode, symbol, option_type, quantity, entry_price, status)
+     VALUES ('live','NIFTYTESTCE','CE',30,100,'OPEN')`,
+  );
+
+  const state = await getRiskState('2026-12-16', 'live', { accountSnapshot: snapshot });
+  assert.equal(state.limits.capital, 10000, 'risk limits reuse the RMS opening balance once');
+  assert.equal(state.limits.risk_budget, 600);
+  assert.equal(state.available_capital, 4000, 'open-position margin is not subtracted a second time');
+  assert.equal(state.equity, 10000);
 });
 
 test('Risk engine: daily loss uses realised + unrealised P&L + charges', async () => {
@@ -359,7 +392,6 @@ function selectionRiskLimits(overrides = {}) {
     stop_loss_pct: 10,
     stop_atr_multiplier: 0,
     stop_atr_max_pct: 20,
-    stop_confirm_buffer_pct: 2,
     target_pct: 40,
     trail_activation_pct: 10,
     trailing_stop_pct: 25,
@@ -396,7 +428,7 @@ async function seedTwoCeContracts(now) {
   ];
 }
 
-test('scanSide: no cheap-strike fallback when the top setup exceeds the risk budget', async () => {
+test('scanSide: skips a setup that exceeds the risk budget for a cheaper strike that fits', async () => {
   await resetDb();
   clearLiveState();
   const now = new Date('2026-12-16T06:00:00.000Z');
@@ -415,14 +447,14 @@ test('scanSide: no cheap-strike fallback when the top setup exceeds the risk bud
   assert.equal(cheap.affordability_ok, true);
   assert.equal(top.risk_fit, false);
   assert.equal(cheap.risk_fit, true);
-  // The top setup is not swapped for the cheaper strike.
-  assert.equal(scan.selection.status, 'NO_ELIGIBLE_CONTRACT');
-  assert.equal(scan.selection.symbol, null);
-  assert.match(scan.selection.reason, /Best setup NIFTY2612224000CE exceeds the risk budget/);
+  // The top setup is skipped for the lower-premium strike that fits the budget.
+  assert.equal(scan.selection.status, 'SELECTED');
+  assert.equal(scan.selection.symbol, 'NIFTY2612224150CE');
+  assert.equal(scan.selection.premium, 40);
   clearLiveState();
 });
 
-test('scanSide: unaffordable top setup blocks selection instead of using a cheaper strike', async () => {
+test('scanSide: unaffordable top setup is skipped for the largest affordable premium', async () => {
   await resetDb();
   clearLiveState();
   const now = new Date('2026-12-16T06:00:00.000Z');
@@ -438,9 +470,9 @@ test('scanSide: unaffordable top setup blocks selection instead of using a cheap
   assert.equal(cheap.technical_ok, true);
   assert.equal(top.affordability_ok, false);
   assert.equal(cheap.affordability_ok, true);
-  assert.equal(scan.selection.status, 'NO_ELIGIBLE_CONTRACT');
-  assert.equal(scan.selection.symbol, null);
-  assert.match(scan.selection.reason, /Best setup NIFTY2612224000CE is not affordable/);
+  assert.equal(scan.selection.status, 'SELECTED');
+  assert.equal(scan.selection.symbol, 'NIFTY2612224150CE');
+  assert.equal(scan.selection.premium, 40);
   clearLiveState();
 });
 
@@ -500,4 +532,62 @@ test('Trailing-stop comparison: out-of-sample split, charges, small-sample rejec
   assert.equal(stored.rows[0].count, result.results.length);
   const versions = await query(`SELECT count(*)::int AS count FROM strategy_versions`);
   assert.ok(versions.rows[0].count >= 3);
+});
+
+test('scanSide: premium-first ranking selects the higher-premium eligible contract', async () => {
+  await resetDb();
+  clearLiveState();
+  const now = new Date('2026-12-16T06:00:00.000Z');
+  const contracts = await seedTwoCeContracts(now);
+  const scan = await scanSide({
+    side: 'CE', contracts, expiry: '2026-12-22', spot: 24000, capital: 20000,
+    niftyAnalysis: SELECTION_NIFTY, now,
+    riskLimits: selectionRiskLimits(),
+  });
+  assert.equal(scan.selection.status, 'SELECTED');
+  assert.equal(scan.selection.symbol, 'NIFTY2612224000CE');
+  assert.equal(scan.selection.premium, 130);
+  assert.equal(scan.contracts[0].instrument_token, 5001);
+  clearLiveState();
+});
+
+test('scanSide: affordable contracts stay sorted by premium for the scanner fallback', async () => {
+  await resetDb();
+  clearLiveState();
+  const now = new Date('2026-12-16T06:00:00.000Z');
+  const contracts = await seedTwoCeContracts(now);
+  const scan = await scanSide({
+    side: 'CE', contracts, expiry: '2026-12-22', spot: 24000, capital: 20000,
+    niftyAnalysis: SELECTION_NIFTY, now,
+    riskLimits: selectionRiskLimits({ risk_budget: 600, risk_per_trade_pct: 6 }),
+  });
+  assert.equal(scan.selection.status, 'SELECTED');
+  assert.equal(scan.selection.symbol, 'NIFTY2612224150CE');
+  const affordable = scan.contracts.filter((contract) => contract.affordability?.status === 'PASS');
+  assert.ok(affordable.length >= 2);
+  assert.equal(affordable[0].instrument_token, 5001);
+  assert.ok(Number(affordable[0].premium) >= Number(affordable[1].premium));
+  clearLiveState();
+});
+
+test('Historical candles replace an incomplete live candle after a restart', async () => {
+  await resetDb();
+  const ts = new Date('2026-12-16T05:00:00.000Z');
+  await query(
+    `INSERT INTO candles (instrument_token, interval, ts, open, high, low, close, volume, source, is_complete, quality_status)
+     VALUES (5001,'FIVE_MINUTE',$1,10,11,9,10,100,'live_ticks',false,'INCOMPLETE')`,
+    [ts.toISOString()],
+  );
+  const { insertCandles } = await import('../src/services/market/candle.service.js');
+  const result = await insertCandles(5001, 'FIVE_MINUTE', [
+    { ts, open: 10.5, high: 12, low: 10, close: 11.5, volume: 200 },
+  ], 'angel_one');
+  assert.equal(result.inserted, 1);
+  const row = (await query(
+    `SELECT * FROM candles WHERE instrument_token = 5001 AND interval = 'FIVE_MINUTE' AND ts = $1`,
+    [ts.toISOString()],
+  )).rows[0];
+  assert.equal(row.is_complete, true);
+  assert.equal(Number(row.close), 11.5);
+  assert.equal(row.source, 'angel_one');
 });

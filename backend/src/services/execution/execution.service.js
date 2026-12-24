@@ -59,6 +59,8 @@ export async function setMode(mode, phrase, actor = 'operator') {
     await setLiveArmed(false);
     await audit(actor, 'set_mode', 'app_settings', 'mode', { mode: 'paper' });
     await logEvent('info', 'execution', 'Execution mode set to PAPER.');
+    const { clearScannerSnapshot } = await import('../agent/agent.service.js');
+    clearScannerSnapshot();
     return { ok: true, mode: 'paper', live_armed: false };
   }
   if (!config.liveTradingEnabled) {
@@ -66,7 +68,7 @@ export async function setMode(mode, phrase, actor = 'operator') {
     error.status = 403;
     throw error;
   }
-  if (String(phrase || '').trim() !== config.liveConfirmationPhrase) {
+  if (String(phrase || '').trim().toUpperCase() !== String(config.liveConfirmationPhrase || '').trim().toUpperCase()) {
     const error = new Error(`Confirmation phrase did not match. Type ${config.liveConfirmationPhrase}.`);
     error.status = 422;
     throw error;
@@ -77,6 +79,17 @@ export async function setMode(mode, phrase, actor = 'operator') {
     error.status = 409;
     throw error;
   }
+  // Refresh the live configured capital from Angel One before arming.
+  const { getLiveAccountSnapshot } = await import('../broker/broker.service.js');
+  const liveAccount = await getLiveAccountSnapshot({ force: true });
+  const liveCapital = Number(liveAccount?.configured ?? liveAccount?.available);
+  if (!Number.isFinite(liveCapital) || liveCapital <= 0) {
+    const error = new Error('Angel One did not return a usable live balance.');
+    error.status = 409;
+    throw error;
+  }
+  const { setLiveCapital } = await import('../risk.service.js');
+  await setLiveCapital(liveCapital, actor);
   await query(
     `INSERT INTO app_settings (key, value, updated_at) VALUES ('mode', to_jsonb('live'::text), now())
      ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()`,
@@ -84,6 +97,8 @@ export async function setMode(mode, phrase, actor = 'operator') {
   await setLiveArmed(true);
   await audit(actor, 'arm_live', 'app_settings', 'mode', { mode: 'live' });
   await logEvent('warn', 'execution', 'LIVE mode armed by operator.');
+  const { clearScannerSnapshot } = await import('../services/agent/agent.service.js');
+  clearScannerSnapshot();
   return { ok: true, mode: 'live', live_armed: true };
 }
 
@@ -346,8 +361,8 @@ export async function applyTrailingStop({ position, price, limits, atrValue = nu
 // Check open positions against live quotes. Hard risk exits (stop-loss/trailing)
 // always run first; analytical exit intelligence runs after them.
 export async function monitorPositions(now = new Date()) {
-  const limits = await computeRiskLimits();
   for (const mode of ['paper', 'live']) {
+    const limits = await computeRiskLimits(mode);
     const open = await many(`SELECT * FROM positions WHERE mode = $1 AND status = 'OPEN'`, [mode]);
     if (!open.length) continue;
     let niftyAnalysis = null;
@@ -368,8 +383,11 @@ export async function monitorPositions(now = new Date()) {
         await logEvent('warn', 'execution', `Skipped ${position.symbol}: quote is ${freshness.status.toLowerCase()}.`, { position_id: position.id });
         continue;
       }
-      const price = mode === 'live' ? (quote.ltp ?? null) : (quote.bid ?? quote.ltp);
-      if (price == null) continue;
+      // Shared exit-decision price for both modes: last traded price. Execution
+      // price is handled separately (bid for paper, broker fill for live).
+      const decisionPrice = quote.ltp ?? quote.bid ?? null;
+      const executionPrice = mode === 'live' ? (quote.ltp ?? null) : (quote.bid ?? quote.ltp ?? null);
+      if (decisionPrice == null) continue;
       let optionIndicators = null;
       let atrPrev = null;
       let lastCandleClose = null;
@@ -385,16 +403,16 @@ export async function monitorPositions(now = new Date()) {
         optionIndicators = null;
       }
       const { stop: trailingStop } = await applyTrailingStop({
-        position, price, limits, atrValue: optionIndicators?.atr14 ?? null,
+        position, price: decisionPrice, limits, atrValue: optionIndicators?.atr14 ?? null,
       });
-      const highest = Math.max(Number(position.highest_price ?? position.entry_price), Number(price));
+      const highest = Math.max(Number(position.highest_price ?? position.entry_price), Number(decisionPrice));
       await query(
         `UPDATE positions SET current_price = $1, highest_price = $2 WHERE id = $3`,
-        [price, highest, position.id],
+        [decisionPrice, highest, position.id],
       );
       const decision = evaluateExitIntelligence({
         position,
-        price,
+        price: decisionPrice,
         highest,
         trailingStop,
         now,
@@ -410,7 +428,7 @@ export async function monitorPositions(now = new Date()) {
       if (decision.action !== 'EXIT') continue;
       await logEvent('info', 'execution', `Exit signal for ${position.symbol}: ${decision.reason}.`, { priority: decision.priority, reasons: decision.reasons });
       if (mode === 'paper') {
-        await closePosition(position.id, { exitPrice: price, reason: decision.reason, mode: 'paper' });
+        await closePosition(position.id, { exitPrice: executionPrice, reason: decision.reason, mode: 'paper' });
       } else if (await getLiveArmed()) {
         await placeLiveExit(position, decision.reason).catch((error) => logEvent('error', 'execution', 'Live exit failed.', { error: error.message }));
       }

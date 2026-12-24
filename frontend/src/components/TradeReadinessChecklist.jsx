@@ -82,6 +82,9 @@ function sectionStatus(...statuses) {
 }
 
 function decisionState(finalDecision, finalEligibility, mode) {
+  if (String(finalDecision?.status ?? '').toUpperCase().includes('POSITION OPEN') || finalDecision?.open_position) {
+    return { label: 'POSITION OPEN', status: 'WARNING' }
+  }
   if (finalDecision?.entry_eligible === true) {
     return mode === 'paper'
       ? { label: 'READY', status: 'PASS' }
@@ -101,6 +104,7 @@ function decisionState(finalDecision, finalEligibility, mode) {
 function compactReason(value, quorum, readyIndicators, totalIndicators) {
   const text = String(value ?? '').toLowerCase()
   if (!text) return null
+  if (text.includes('position open')) return 'Position open; managing exits. No new entry until it closes.'
   const pcr = text.match(/(?:put\/call ratio|pcr)\s*([\d.]+)/)
   if (pcr) return `PCR ${pcr[1]}: put-side pressure.`
   if (text.includes('quorum') || text.includes('signal')) {
@@ -165,9 +169,15 @@ export default function TradeReadinessChecklist({ readiness, readinessError, age
   const feedStatus = readiness?.feed_state ?? feed?.status
   const feedResult = sectionStatus(statusOf(feed), statusOf(auth))
   const niftyResult = sectionStatus(statusOf(niftyQuote), statusOf(niftyCandles))
+  const sideCoverage = (side) => {
+    const required = Number(side.required ?? 0)
+    const covered = Number(side.covered ?? 0)
+    if (required === 0) return 'WARNING'
+    return covered === required ? 'PASS' : 'FAIL'
+  }
   const optionResult = sectionStatus(
-    Number(ce.covered ?? 0) === Number(ce.required ?? 0) && Number(ce.required ?? 0) > 0 ? 'PASS' : 'FAIL',
-    Number(pe.covered ?? 0) === Number(pe.required ?? 0) && Number(pe.required ?? 0) > 0 ? 'PASS' : 'FAIL',
+    sideCoverage(ce),
+    sideCoverage(pe),
     statusOf(optionCandles),
   )
   const indicatorResult = indicatorDiagnostics.length
@@ -187,7 +197,7 @@ export default function TradeReadinessChecklist({ readiness, readinessError, age
   const decision = decisionState(finalDecision, finalEligibility, paperMode)
   const riskResult = statusOf(risk)
   const liveArmed = agentStatus?.live_armed === true
-  const modeResult = paperMode === 'paper' && !liveArmed
+  const modeResult = (paperMode === 'paper' && !liveArmed) || (paperMode === 'live' && liveArmed)
     ? 'PASS'
     : liveArmed
       ? 'FAIL'
@@ -366,7 +376,7 @@ export default function TradeReadinessChecklist({ readiness, readinessError, age
           {!blockerReasons.length && decision.status === 'PASS' && (
             <div className="trc-blocker trc-blocker--clear">
               <StatusMark status="PASS" />
-              <span>Backend permits paper execution.</span>
+              <span>Backend permits execution.</span>
             </div>
           )}
         </Section>
