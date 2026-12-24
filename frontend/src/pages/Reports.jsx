@@ -60,6 +60,16 @@ function TradeDetails({ rows }) {
             <span>
               <b>EXIT</b> {moment(row.exit_time ?? row.ts)}
             </span>
+            {row.features?.exit_decision_price != null && (
+              <span>
+                <b>EXIT DECISION</b> {money(row.features.exit_decision_price)}
+              </span>
+            )}
+            {row.features?.exit_slippage != null && (
+              <span>
+                <b>SLIPPAGE</b> {money(row.features.exit_slippage)}
+              </span>
+            )}
           </div>
           <div className="trade-reasons">
             <span>
@@ -74,7 +84,7 @@ function TradeDetails({ rows }) {
         </div>
       </div>
       <p className="plate-note" style={{ marginTop: 10 }}>
-        HIGH is the highest premium recorded on the live feed between the entry and exit timestamps.
+        HIGH is the highest premium recorded on the live feed between the entry and exit timestamps. EXIT DECISION is the shared decision price. EXIT is the simulated fill or the broker fill. SLIPPAGE is EXIT minus EXIT DECISION.
       </p>
     </div>
   )

@@ -48,15 +48,18 @@ export function evaluateExitIntelligence({
 
   // 1. Hard stop-loss / trailing stop (highest priority).
   if (Number.isFinite(current) && effectiveStop > 0 && current <= effectiveStop) {
-    const isTrailing = trail != null && trail >= initialStop;
+    const isBreakeven = trail != null && trail > initialStop && trail <= entry;
+    const isTrailing = !isBreakeven && trail != null && trail >= initialStop;
     return {
       action: 'EXIT',
-      reason: isTrailing ? 'TRAILING_STOP' : 'STOP_LOSS',
+      reason: isBreakeven ? 'BREAKEVEN_STOP' : (isTrailing ? 'TRAILING_STOP' : 'STOP_LOSS'),
       priority: 'HARD_RISK',
       effective_stop: round(effectiveStop),
-      reasons: [isTrailing
-        ? `Price ${round(current)} reached trailing stop ${round(effectiveStop)}.`
-        : `Price ${round(current)} reached initial stop ${round(effectiveStop)}.`],
+      reasons: [isBreakeven
+        ? `Price ${round(current)} reached breakeven stop ${round(effectiveStop)}.`
+        : (isTrailing
+          ? `Price ${round(current)} reached trailing stop ${round(effectiveStop)}.`
+          : `Price ${round(current)} reached initial stop ${round(effectiveStop)}.`)],
     };
   }
   // 2. Target.

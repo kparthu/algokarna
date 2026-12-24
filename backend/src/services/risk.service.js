@@ -168,6 +168,7 @@ export async function computeRiskLimits(mode = 'paper', options = {}) {
     max_holding_minutes: Number(profile.max_holding_minutes ?? 240),
     slippage_pct: Number(profile.slippage_pct ?? 0.25),
     allow_reentry_after_stop: Boolean(profile.allow_reentry_after_stop),
+    reentry_cooldown_minutes: Number(profile.reentry_cooldown_minutes ?? 3),
     eod_exit_time: profile.eod_exit_time || '15:05',
     quality_min_score: Number(profile.quality_min_score ?? 55),
     max_open_positions: 1,
@@ -205,6 +206,7 @@ export async function updateRiskLimits(body, actor = 'operator') {
     entry_spike_pullback_pct: ['entry_spike_pullback_pct', 0, 15],
     trailing_vol_multiplier: ['trailing_vol_multiplier', 0.5, 10],
     max_holding_minutes: ['max_holding_minutes', 1, 1000],
+    reentry_cooldown_minutes: ['reentry_cooldown_minutes', 0, 60],
     slippage_pct: ['slippage_pct', 0, 10],
     quality_min_score: ['quality_min_score', 0, 100],
   };
@@ -224,7 +226,7 @@ export async function updateRiskLimits(body, actor = 'operator') {
       error.status = 422;
       throw error;
     }
-    params.push(column === 'max_holding_minutes' ? Math.floor(value) : value);
+    params.push(['max_holding_minutes', 'reentry_cooldown_minutes'].includes(column) ? Math.floor(value) : value);
     updates.push(`${column} = $${params.length}`);
   }
   if (body.trailing_mode !== undefined) {
@@ -477,6 +479,30 @@ export async function evaluateEntryGate({ mode = 'paper', now = new Date(), open
       ? `Re-entry after ${state.last_exit_reason || 'STOP_LOSS / TRAILING_STOP'} exit is blocked for the day.`
       : 'No stop-exit re-entry block.');
 
+  // Short cooldown after a stop-like exit. Re-entry is allowed by the daily
+  // rule, but not on the same tick as the exit.
+  const cooldownMinutes = Number(limits.reentry_cooldown_minutes ?? 0);
+  let cooldownOk = true;
+  let cooldownDetail = 'No stop-exit cooldown active.';
+  if (cooldownMinutes > 0) {
+    const lastClosed = await one(
+      `SELECT exit_reason, closed_at FROM positions
+        WHERE mode = $1 AND status = 'CLOSED' AND closed_at IS NOT NULL
+        ORDER BY closed_at DESC LIMIT 1`,
+      [mode],
+    );
+    if (lastClosed?.closed_at) {
+      const stopLike = ['STOP_LOSS', 'TRAILING_STOP', 'BREAKEVEN_STOP'].includes(String(lastClosed.exit_reason || '').toUpperCase());
+      const elapsedMin = (new Date(now).getTime() - new Date(lastClosed.closed_at).getTime()) / 60_000;
+      if (stopLike && elapsedMin >= 0 && elapsedMin < cooldownMinutes) {
+        cooldownOk = false;
+        const wait = Math.max(1, Math.ceil(cooldownMinutes - elapsedMin));
+        cooldownDetail = `Re-entry cooldown after ${lastClosed.exit_reason}: wait ${wait} more minute(s).`;
+      }
+    }
+  }
+  addCheck('reentry_cooldown', 'Re-entry cooldown', cooldownOk, cooldownDetail);
+
   addCheck('open_position_slot', 'Open position slot', openPositions < limits.max_open_positions,
     openPositions >= limits.max_open_positions
       ? `Maximum open positions reached (${openPositions}/${limits.max_open_positions}).`
@@ -660,7 +686,7 @@ export async function recordTradeClosed({ day, mode = 'paper', netPnl, grossPnl 
   const haltReason = halted
     ? (consecutive >= limits.max_consecutive_losses ? 'Consecutive-loss limit reached.' : 'Daily loss limit reached.')
     : null;
-  const stopExit = ['STOP_LOSS', 'TRAILING_STOP'].includes(String(exitReason || '').toUpperCase());
+  const stopExit = ['STOP_LOSS', 'TRAILING_STOP', 'BREAKEVEN_STOP'].includes(String(exitReason || '').toUpperCase());
   const reentryBlocked = stopExit && !limits.allow_reentry_after_stop;
   await query(
     `UPDATE risk_state

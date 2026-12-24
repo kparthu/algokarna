@@ -22,6 +22,7 @@ const INTEGER_FIELDS = [
   ['max_open_positions', 'MAX OPEN POSITIONS'],
   ['max_consecutive_losses', 'MAX CONSECUTIVE LOSSES'],
   ['max_holding_minutes', 'MAX HOLDING MINUTES'],
+  ['reentry_cooldown_minutes', 'RE-ENTRY COOLDOWN (MIN)'],
 ]
 
 function Bar({ value, max, tone }) {

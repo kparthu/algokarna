@@ -214,7 +214,7 @@ export async function placePaperEntry({ decision, contract, entryPrice, plan, re
   return result;
 }
 
-export async function closePosition(positionId, { exitPrice = null, reason = 'MANUAL_EXIT', mode = null } = {}) {
+export async function closePosition(positionId, { exitPrice = null, decisionPrice = null, reason = 'MANUAL_EXIT', mode = null, existingOrderId = null } = {}) {
   const position = await one(`SELECT * FROM positions WHERE id = $1 AND status = 'OPEN'`, [positionId]);
   if (!position) {
     const error = new Error('Open position not found.');
@@ -243,6 +243,9 @@ export async function closePosition(positionId, { exitPrice = null, reason = 'MA
   const exitCharges = calculateOrderCharges({ premium: price, quantity, side: 'SELL' });
   const gross = Math.round((price - entryPrice) * quantity * 100) / 100;
   const net = Math.round((gross - entryCharges.total - exitCharges.total) * 100) / 100;
+  const exitDecision = decisionPrice == null ? null : Number(decisionPrice);
+  const exitDecisionValid = exitDecision != null && Number.isFinite(exitDecision) ? exitDecision : null;
+  const exitSlippage = exitDecisionValid == null ? null : Math.round((Number(price) - exitDecisionValid) * 100) / 100;
   const outcome = net > 0 ? 'win' : net < 0 ? 'loss' : 'breakeven';
   const now = new Date();
 
@@ -255,21 +258,33 @@ export async function closePosition(positionId, { exitPrice = null, reason = 'MA
     );
     if (!update.rowCount) throw Object.assign(new Error('Position was already closed.'), { status: 409 });
     const updated = update.rows[0];
-    const orderRes = await client.query(
-      `INSERT INTO orders (decision_id, mode, client_order_id, instrument_token, symbol, option_type, side, order_type,
-                           quantity, lot_size, filled_price, status, charges, request, response, placed_at, filled_at)
-       VALUES ($1,$2,$3,$4,$5,$6,'SELL','MARKET',$7,$8,$9,'COMPLETE',$10,$11,$12,$13,$13) RETURNING *`,
-      [
-        position.decision_id, targetMode, `${targetMode}-exit-${position.id}-${crypto.randomUUID().slice(0, 8)}`,
-        position.instrument_token, position.symbol, position.option_type, quantity, position.lot_size,
-        price, exitCharges.total, JSON.stringify({ reason, charge_breakdown: exitCharges }), JSON.stringify({ verified: true, simulated: targetMode === 'paper' }),
-        now.toISOString(),
-      ],
-    );
+    let orderId = existingOrderId;
+    if (existingOrderId != null) {
+      const updatedOrder = await client.query(
+        `UPDATE orders SET filled_price = $1, status = 'COMPLETE', charges = $2, updated_at = now(), filled_at = $3
+          WHERE id = $4 RETURNING id`,
+        [price, exitCharges.total, now.toISOString(), existingOrderId],
+      );
+      if (!updatedOrder.rowCount) orderId = null;
+    }
+    if (orderId == null) {
+      const orderRes = await client.query(
+        `INSERT INTO orders (decision_id, mode, client_order_id, instrument_token, symbol, option_type, side, order_type,
+                             quantity, lot_size, filled_price, status, charges, request, response, placed_at, filled_at)
+         VALUES ($1,$2,$3,$4,$5,$6,'SELL','MARKET',$7,$8,$9,'COMPLETE',$10,$11,$12,$13,$13) RETURNING *`,
+        [
+          position.decision_id, targetMode, `${targetMode}-exit-${position.id}-${crypto.randomUUID().slice(0, 8)}`,
+          position.instrument_token, position.symbol, position.option_type, quantity, position.lot_size,
+          price, exitCharges.total, JSON.stringify({ reason, charge_breakdown: exitCharges }), JSON.stringify({ verified: true, simulated: targetMode === 'paper' }),
+          now.toISOString(),
+        ],
+      );
+      orderId = orderRes.rows[0].id;
+    }
     await client.query(
       `INSERT INTO trade_executions (order_id, position_id, mode, execution_type, price, quantity, charges, executed_at)
        VALUES ($1,$2,$3,'EXIT',$4,$5,$6,$7)`,
-      [orderRes.rows[0].id, position.id, targetMode, price, quantity, exitCharges.total, now.toISOString()],
+      [orderId, position.id, targetMode, price, quantity, exitCharges.total, now.toISOString()],
     );
     await client.query(
       `INSERT INTO trade_journal (ts, mode, position_id, decision_id, symbol, option_type, quantity, entry_price, exit_price,
@@ -283,6 +298,7 @@ export async function closePosition(positionId, { exitPrice = null, reason = 'MA
         JSON.stringify({
           stop_loss: position.stop_loss, target: position.target, trail_activation: position.trail_activation,
           expiry: position.expiry, strike: position.strike, lot_size: position.lot_size,
+          exit_decision_price: exitDecisionValid, exit_slippage: exitSlippage,
         }),
       ],
     );
@@ -294,7 +310,7 @@ export async function closePosition(positionId, { exitPrice = null, reason = 'MA
     day: todayIst(now), mode: targetMode, netPnl: net, grossPnl: gross,
     charges: entryCharges.total + exitCharges.total, tradeId: position.id, exitReason: reason,
   });
-  await logEvent('info', 'execution', `PAPER SELL ${position.symbol} x${quantity} at ₹${price} (${reason}); net ${net}.`);
+  await logEvent('info', 'execution', `${targetMode.toUpperCase()} SELL ${position.symbol} x${quantity} at ₹${price} (${reason}); net ${net}.`);
   await audit('agent', 'exit_position', 'positions', positionId, { price, reason, net });
   await enqueueLocalNotification({
     level: net >= 0 ? 'info' : 'warning',
@@ -306,6 +322,8 @@ export async function closePosition(positionId, { exitPrice = null, reason = 'MA
   return {
     ...closed,
     exit_price: price,
+    exit_decision_price: exitDecisionValid,
+    exit_slippage: exitSlippage,
     gross_pnl: gross,
     net_pnl: net,
     outcome,
@@ -428,9 +446,9 @@ export async function monitorPositions(now = new Date()) {
       if (decision.action !== 'EXIT') continue;
       await logEvent('info', 'execution', `Exit signal for ${position.symbol}: ${decision.reason}.`, { priority: decision.priority, reasons: decision.reasons });
       if (mode === 'paper') {
-        await closePosition(position.id, { exitPrice: executionPrice, reason: decision.reason, mode: 'paper' });
+        await closePosition(position.id, { exitPrice: executionPrice, decisionPrice, reason: decision.reason, mode: 'paper' });
       } else if (await getLiveArmed()) {
-        await placeLiveExit(position, decision.reason).catch((error) => logEvent('error', 'execution', 'Live exit failed.', { error: error.message }));
+        await placeLiveExit(position, decision.reason, { decisionPrice }).catch((error) => logEvent('error', 'execution', 'Live exit failed.', { error: error.message }));
       }
     }
   }
@@ -551,45 +569,91 @@ export async function placeLiveEntry({ decision, contract, quantity, entryPrice,
   return { ok: false, order_id: brokerOrderId, status: 'SUBMITTED_UNVERIFIED' };
 }
 
-export async function placeLiveExit(position, reason) {
-  const session = await ensureSession();
-  const cred = await getCredentialsDecrypted();
+export async function placeLiveExit(position, reason, options = {}) {
+  const { decisionPrice = null, broker = null, session: providedSession = null, cred: providedCred = null } = options || {};
+  const client = broker ?? angel;
+  const session = providedSession ?? await ensureSession();
+  const cred = providedCred ?? await getCredentialsDecrypted();
   if (!session || !cred) throw new Error('No verified Angel One session.');
-  const payload = {
-    variety: 'NORMAL',
-    tradingsymbol: position.symbol,
-    symboltoken: String(position.instrument_token),
-    transactiontype: 'SELL',
-    exchange: 'NSE',
-    ordertype: 'MARKET',
-    producttype: 'INTRADAY',
-    duration: 'DAY',
-    price: 0,
-    squareoff: 0,
-    stoploss: 0,
-    trailingStopLoss: 0,
-    quantity: Number(position.quantity),
-  };
-  const result = await angel.placeOrder({ apiKey: cred.api_key, jwt: session.jwt, clientId: cred.client_id, order: payload });
-  const brokerOrderId = result?.data?.orderid ?? null;
-  await query(
-    `INSERT INTO orders (decision_id, mode, client_order_id, broker_order_id, instrument_token, symbol, option_type, side, order_type, quantity, status, request, response)
-     VALUES ($1,'live',$2,$3,$4,$5,$6,'SELL','MARKET',$7,$8,$9,$10)`,
-    [position.decision_id, `karna-exit-${position.id}-${crypto.randomUUID().slice(0, 8)}`, brokerOrderId,
-      position.instrument_token, position.symbol, position.option_type, position.quantity,
-      brokerOrderId ? 'SUBMITTED' : 'SUBMISSION_UNVERIFIED', JSON.stringify(payload), JSON.stringify(result ?? null)],
+
+  // Duplicate guard: if this position already has a SELL order, reconcile it
+  // instead of submitting a second exit order.
+  const existing = await many(
+    `SELECT id, broker_order_id, status FROM orders
+      WHERE decision_id = $1 AND mode = 'live' AND side = 'SELL' AND status NOT IN ('REJECTED')
+      ORDER BY id DESC LIMIT 1`,
+    [position.decision_id],
   );
-  await logEvent('warn', 'execution', `Live SELL submitted for ${position.symbol}: ${reason}.`, { brokerOrderId });
-  if (brokerOrderId) {
-    await enqueueLocalNotification({
-      level: 'warning',
-      category: 'exit',
-      title: `LIVE EXIT · ${position.symbol}`,
-      body: `SELL ${position.quantity} submitted · ${reason}`,
-      entityId: position.id,
-    });
+  let orderRowId = existing[0]?.id ?? null;
+  let brokerOrderId = existing[0]?.broker_order_id ?? null;
+
+  if (orderRowId == null) {
+    const payload = {
+      variety: 'NORMAL',
+      tradingsymbol: position.symbol,
+      symboltoken: String(position.instrument_token),
+      transactiontype: 'SELL',
+      exchange: 'NSE',
+      ordertype: 'MARKET',
+      producttype: 'INTRADAY',
+      duration: 'DAY',
+      price: 0,
+      squareoff: 0,
+      stoploss: 0,
+      trailingStopLoss: 0,
+      quantity: Number(position.quantity),
+    };
+    const result = await client.placeOrder({ apiKey: cred.api_key, jwt: session.jwt, clientId: cred.client_id, order: payload });
+    brokerOrderId = result?.data?.orderid ?? null;
+    const inserted = await query(
+      `INSERT INTO orders (decision_id, mode, client_order_id, broker_order_id, instrument_token, symbol, option_type, side, order_type, quantity, status, request, response)
+       VALUES ($1,'live',$2,$3,$4,$5,$6,'SELL','MARKET',$7,$8,$9,$10) RETURNING id`,
+      [position.decision_id, `karna-exit-${position.id}-${crypto.randomUUID().slice(0, 8)}`, brokerOrderId,
+        position.instrument_token, position.symbol, position.option_type, position.quantity,
+        brokerOrderId ? 'SUBMITTED' : 'SUBMISSION_UNVERIFIED', JSON.stringify(payload), JSON.stringify(result ?? null)],
+    );
+    orderRowId = inserted.rows[0]?.id ?? null;
+    await logEvent('warn', 'execution', `Live SELL submitted for ${position.symbol}: ${reason}.`, { brokerOrderId });
   }
-  return { ok: Boolean(brokerOrderId), order_id: brokerOrderId, reason };
+
+  if (!brokerOrderId) return { ok: false, order_id: null, status: 'SUBMISSION_UNVERIFIED', reason };
+
+  // Verify the broker fill. Only a verified COMPLETE fill closes the position,
+  // and the recorded exit price is the actual broker average fill price.
+  try {
+    const book = await client.getOrderBook({ apiKey: cred.api_key, jwt: session.jwt, clientId: cred.client_id });
+    const match = book.find((row) => String(row.orderid) === String(brokerOrderId));
+    if (!match) return { ok: false, order_id: brokerOrderId, status: 'SUBMITTED_UNVERIFIED', reason };
+    const status = mapBrokerOrderStatus(match.status);
+    const avgPrice = Number(match.averageprice || match.price || 0) || null;
+    if (orderRowId != null) {
+      await query(
+        `UPDATE orders SET status = $1, filled_price = $2, rejection_reason = $3, updated_at = now(),
+           filled_at = CASE WHEN $1 = 'COMPLETE' THEN now() ELSE filled_at END
+         WHERE id = $4`,
+        [status, avgPrice, match.text ?? null, orderRowId],
+      );
+    }
+    if (status === 'COMPLETE' && avgPrice) {
+      await closePosition(position.id, { exitPrice: avgPrice, decisionPrice, reason, mode: 'live', existingOrderId: orderRowId });
+      await enqueueLocalNotification({
+        level: 'warning',
+        category: 'exit',
+        title: `LIVE EXIT · ${position.symbol}`,
+        body: `SELL ${position.quantity} filled at ₹${avgPrice} · ${reason}`,
+        entityId: position.id,
+      });
+      return { ok: true, order_id: brokerOrderId, status, price: avgPrice, reason };
+    }
+    if (status === 'REJECTED') {
+      await logEvent('error', 'execution', `Live SELL rejected for ${position.symbol}: ${reason}.`, { brokerOrderId, text: match.text ?? null });
+      return { ok: false, order_id: brokerOrderId, status, reason };
+    }
+    return { ok: false, order_id: brokerOrderId, status, pending: true, reason };
+  } catch (error) {
+    await logEvent('error', 'execution', 'Live exit verification failed.', { error: error.message, brokerOrderId });
+    return { ok: false, order_id: brokerOrderId, status: 'VERIFICATION_FAILED', error: error.message, reason };
+  }
 }
 
 export async function reconcilePositions() {
