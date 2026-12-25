@@ -250,6 +250,10 @@ export default function AgentTrading() {
   const mode = status?.mode ?? 'paper'
   const positions = status?.positions ?? []
   const trades = status?.trades ?? { today: 0, max: 0, remaining: 0 }
+  const readinessMismatch = Boolean(status && readiness && (
+    (status.mode && readiness.mode && status.mode !== readiness.mode)
+    || (trades.today != null && readiness.today_trades != null && Number(trades.today) !== Number(readiness.today_trades))
+  ))
   const pnl = status?.pnl ?? {}
   const indicatorDiagnostics = readiness?.option_indicator_diagnostics ?? []
   const capital = status?.capital ?? {}
@@ -328,6 +332,7 @@ export default function AgentTrading() {
               <Matrix
                 rows={[
                   ['Trades today', `${trades.today ?? 0} / ${trades.max ?? 0}`],
+                  ['Wins / losses today', `${trades.wins ?? 0} / ${trades.losses ?? 0}`],
                   ['Remaining allowance', String(trades.remaining ?? 0)],
                   ['Open positions', String(positions.length)],
                   ['Unrealised P&L', money(pnl.unrealised), pnl.unrealised < 0 ? 'neg' : 'pos'],
@@ -388,8 +393,12 @@ export default function AgentTrading() {
             )}
             {readiness && (
               <p className="plate-note">
-                Consecutive losses today {readiness.consecutive_losses} / {readiness.max_consecutive_losses}
+                {readiness.overall_status === 'PENDING' ? 'Pending scan · ' : ''}
+                Today: {readiness.today_losses ?? 0}L/{readiness.today_wins ?? 0}W · {readiness.today_trades ?? '—'}/{readiness.max_trades_per_day ?? '—'} trades · C{readiness.consecutive_losses ?? 0}/{readiness.max_consecutive_losses ?? '—'}
+                {' · '}P&L {money(readiness.today_pnl)} · chg {money(readiness.today_charges)}
+                {' · '}upd {readiness.snapshot_age_seconds != null ? `${readiness.snapshot_age_seconds}s` : '—'}
                 {' · '}feed {readiness.feed_state}
+                {readinessMismatch ? <span style={{ color: 'var(--orange)' }}>{' · '}source mismatch</span> : null}
               </p>
             )}
           </Plate>

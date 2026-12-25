@@ -758,6 +758,8 @@ export async function getAgentStatus() {
       today: Number(riskState.trades_opened),
       max: limits.max_trades_per_day,
       remaining: Math.max(0, limits.max_trades_per_day - Number(riskState.trades_opened)),
+      wins: Number((await one(`SELECT wins, losses FROM daily_performance WHERE day = $1 AND mode = $2`, [todayIst(), mode]))?.wins ?? 0),
+      losses: Number((await one(`SELECT wins, losses FROM daily_performance WHERE day = $1 AND mode = $2`, [todayIst(), mode]))?.losses ?? 0),
     },
     pnl: {
       realised_today: pnlRealisedToday,

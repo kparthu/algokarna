@@ -1,5 +1,5 @@
 import { config } from '../config.js';
-import { ping } from '../db.js';
+import { ping, one } from '../db.js';
 import { isMarketOpen, marketSessionState, todayIst } from '../lib/time.js';
 import { brokerStatus, brokerDiagnostics } from './broker/broker.service.js';
 import { angelFeed } from './broker/angel.feed.js';
@@ -8,7 +8,7 @@ import { getCandleCoverage } from './market/candle.service.js';
 import { getCurrentExpiry, getOptionContracts, getNiftySpotInstrument } from './market/instrument.service.js';
 import { getLatestQuoteWithFreshness } from './market/tick.service.js';
 import { lastScannerSnapshot } from './agent/agent.service.js';
-import { computeRiskLimits, getRiskState, getEmergencyLock } from './risk.service.js';
+import { computeRiskLimits, getRiskState, getEmergencyLock, computeDailyPnl } from './risk.service.js';
 import { getMode, getOpenPositions } from './execution/execution.service.js';
 
 export async function getHealth() {
@@ -168,8 +168,67 @@ export async function getScanSnapshot() {
   const mode = await getMode();
   const limits = await computeRiskLimits();
   const riskState = await getRiskState(todayIst(), mode);
+  const scanDay = todayIst();
+  const todayPerf = await one(`SELECT wins, losses FROM daily_performance WHERE day = $1 AND mode = $2`, [scanDay, mode]).catch(() => null);
   const spotInstrument = await getNiftySpotInstrument();
   const spotLive = getLatestQuoteWithFreshness(spotInstrument.instrument_token, now);
+  const daily = await computeDailyPnl({ day: scanDay, mode, state: riskState, limits }).catch(() => null);
+  const todayPnl = Number(daily?.day_pnl ?? (Number(riskState.realised_pnl) || 0));
+  const maxDailyLoss = Number(limits.max_daily_loss ?? 0);
+  const lossRoom = Math.round(Math.max(0, maxDailyLoss - Math.max(0, -todayPnl)) * 100) / 100;
+  const openPositions = await getOpenPositions(mode).catch(() => []);
+  const cooldownMinutes = Number(limits.reentry_cooldown_minutes ?? 0);
+  const lastClosed = await one(
+    `SELECT exit_reason, closed_at FROM positions WHERE mode = $1 AND status = 'CLOSED' AND closed_at IS NOT NULL ORDER BY closed_at DESC LIMIT 1`,
+    [mode],
+  ).catch(() => null);
+  let cooldownActive = false;
+  let cooldownRemaining = 0;
+  if (cooldownMinutes > 0 && lastClosed?.closed_at) {
+    const stopLike = ['STOP_LOSS', 'TRAILING_STOP', 'BREAKEVEN_STOP'].includes(String(lastClosed.exit_reason || '').toUpperCase());
+    const elapsedSec = (now.getTime() - new Date(lastClosed.closed_at).getTime()) / 1000;
+    if (stopLike && elapsedSec >= 0 && elapsedSec < cooldownMinutes * 60) {
+      cooldownActive = true;
+      cooldownRemaining = Math.ceil(cooldownMinutes * 60 - elapsedSec);
+    }
+  }
+  const riskFields = {
+    consecutive_losses: Number(riskState.consecutive_losses),
+    max_consecutive_losses: limits.max_consecutive_losses,
+    today_wins: Number(todayPerf?.wins ?? 0),
+    today_losses: Number(todayPerf?.losses ?? 0),
+    today_trades: Number(riskState.trades_opened ?? 0),
+    max_trades_per_day: limits.max_trades_per_day,
+    today_pnl: todayPnl,
+    today_charges: Number(riskState.charges_today ?? 0),
+    max_daily_loss: maxDailyLoss,
+    loss_room: lossRoom,
+    loss_utilization_pct: Number(daily?.loss_utilization_pct ?? 0),
+    daily_loss_breached: Boolean(daily?.loss_breached),
+    risk_halted: Boolean(riskState.halted),
+    risk_halt_reason: riskState.halt_reason ?? null,
+    reentry_blocked_for_day: Boolean(riskState.reentry_blocked && !limits.allow_reentry_after_stop),
+    reentry_cooldown: {
+      active: cooldownActive,
+      remaining_seconds: cooldownRemaining,
+      total_seconds: Math.round(cooldownMinutes * 60),
+      enabled: cooldownMinutes > 0,
+      exit_reason: lastClosed?.exit_reason ?? null,
+      last_exit_at: lastClosed?.closed_at ?? null,
+    },
+    open_positions_risk: openPositions.map((p) => ({
+      id: p.id,
+      symbol: p.symbol ?? null,
+      option_type: p.option_type ?? null,
+      entry_price: Number(p.entry_price ?? 0),
+      current_price: p.current_price == null ? Number(p.entry_price ?? 0) : Number(p.current_price),
+      effective_stop: p.effective_stop == null ? null : Number(p.effective_stop),
+      stop_loss: p.stop_loss == null ? null : Number(p.stop_loss),
+      trailing_stop: p.trailing_stop == null ? null : Number(p.trailing_stop),
+      quantity: Number(p.quantity ?? 0),
+      unrealised_pnl: p.unrealised_pnl == null ? null : Number(p.unrealised_pnl),
+    })),
+  };
 
   // The scanner is refreshed on a schedule. It is not refreshed here, so the
   // health check stays fast and cannot spend the broker rate budget.
@@ -179,8 +238,8 @@ export async function getScanSnapshot() {
       overall_status: 'PENDING',
       mode,
       feed_state: feed.connected ? 'LIVE' : 'CLOSED',
-      consecutive_losses: Number(riskState.consecutive_losses),
-      max_consecutive_losses: limits.max_consecutive_losses,
+      ...riskFields,
+      overextension: { CE: null, PE: null },
       rows: [
         { component: 'Angel One authentication', status: broker.state === 'connected' ? 'PASS' : 'FAIL', details: broker.configured ? `Broker state: ${broker.state}.` : 'Broker credentials are not configured.' },
         { component: 'WebSocket connection', status: feed.connected ? 'PASS' : 'FAIL', details: feed.connected ? `Connected with ${feed.subscribed_option_tokens} option tokens.` : (feed.last_error || 'Feed is not connected.') },
@@ -201,6 +260,8 @@ export async function getScanSnapshot() {
       option_candle_coverage: { CE: { covered: 0, required: 0, missing_symbols: [] }, PE: { covered: 0, required: 0, missing_symbols: [] } },
       decision_diagnostics: { final_decision: { decision: 'NO_TRADE', entry_eligible: false, rejection_reasons: ['No trade analysis yet.'] }, option_selection: { CE: null, PE: null }, signal_quorum: { met: false, agreeing: 0, required: 1 }, signal_families: [], history_sync: { status: 'UNKNOWN' }, volume_sync: { status: 'UNAVAILABLE' } },
       option_indicator_diagnostics: [],
+      snapshot_at: null,
+      snapshot_age_seconds: null,
       checked_at: now.toISOString(),
     };
   }
@@ -280,13 +341,37 @@ export async function getScanSnapshot() {
     indicator_minimum_lookback: { ema21: 21, rsi14: 15, adx14: 28, supertrend_10_3: 10 },
   }));
 
+  const extensionFor = (side) => {
+    const contract = side?.analysis_contract;
+    const indicators = contract?.analysis?.indicators ?? null;
+    const premium = Number(side?.selection?.premium ?? contract?.ask ?? contract?.ltp ?? NaN);
+    const lastClose = Number(indicators?.last_close ?? NaN);
+    const vwap = Number(indicators?.vwap ?? NaN);
+    if (!Number.isFinite(premium) || (!Number.isFinite(lastClose) && !Number.isFinite(vwap))) return null;
+    const pctAboveClose = Number.isFinite(lastClose) && lastClose > 0
+      ? Math.round((premium / lastClose - 1) * 10000) / 100 : null;
+    const pctAboveVwap = Number.isFinite(vwap) && vwap > 0
+      ? Math.round((premium / vwap - 1) * 10000) / 100 : null;
+    return {
+      premium: Math.round(premium * 100) / 100,
+      last_close: Number.isFinite(lastClose) ? Math.round(lastClose * 100) / 100 : null,
+      vwap: Number.isFinite(vwap) ? Math.round(vwap * 100) / 100 : null,
+      pct_above_close: pctAboveClose,
+      pct_above_vwap: pctAboveVwap,
+      warning: (pctAboveClose != null && pctAboveClose > 5) || (pctAboveVwap != null && pctAboveVwap > 25),
+    };
+  };
   const allPass = rows.every((row) => row.status === 'PASS' || row.status === 'READY');
+  const snapshotAt = scanner.captured_at ?? scanner.calculated_at ?? null;
+  const snapshotAgeSeconds = snapshotAt
+    ? Math.max(0, Math.round((Date.now() - new Date(snapshotAt).getTime()) / 1000))
+    : null;
   return {
     overall_status: allPass ? 'READY' : (finalDecision.entry_eligible ? 'READY' : 'BLOCKED'),
     mode,
     feed_state: feed.connected ? 'LIVE' : (isMarketOpen() ? 'STOPPED' : 'CLOSED'),
-    consecutive_losses: Number(riskState.consecutive_losses),
-    max_consecutive_losses: limits.max_consecutive_losses,
+    ...riskFields,
+    overextension: { CE: extensionFor(ce), PE: extensionFor(pe) },
     rows,
     option_candle_coverage: {
       CE: { covered: coveredCe, required: requiredCe, missing_symbols: ceRelevant.filter((row) => !hasCandles(row)).map((row) => row.symbol) },
@@ -301,7 +386,9 @@ export async function getScanSnapshot() {
       volume_sync: scanner.volume_pcr ?? { status: 'UNAVAILABLE' },
     },
     option_indicator_diagnostics: indicatorDiagnostics,
-    checked_at: now.toISOString(),
+    snapshot_at: snapshotAt,
+    snapshot_age_seconds: snapshotAgeSeconds,
+    checked_at: new Date().toISOString(),
   };
 }
 

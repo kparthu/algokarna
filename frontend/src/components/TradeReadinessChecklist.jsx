@@ -24,7 +24,7 @@ function CheckRow({ label, status, value, title = value }) {
       <StatusMark status={status} />
       <span className="trc-check-label">{label}</span>
       <span className="trc-check-meta">
-        <span className="trc-check-value" title={title}>{value || '—'}</span>
+        <span className="trc-check-value" title={title} aria-label={typeof title === 'string' ? title : undefined}>{value || '—'}</span>
       </span>
     </div>
   )
@@ -69,6 +69,11 @@ function formatNumber(value, digits = 2) {
 
 function formatMoney(value) {
   return value == null || !Number.isFinite(Number(value)) ? '—' : `₹${formatNumber(value)}`
+}
+
+function fmtPct(value) {
+  if (value == null || !Number.isFinite(Number(value))) return '—'
+  return `${Number(value) > 0 ? '+' : ''}${formatNumber(value)}%`
 }
 
 function statusOf(row) {
@@ -151,6 +156,39 @@ export default function TradeReadinessChecklist({ readiness, readinessError, age
   const affordability = row('Affordability')
   const risk = row('Risk control')
   const trades = agentStatus?.trades ?? {}
+  const pendingReadiness = readiness?.overall_status === 'PENDING'
+  const dayLosses = trades.losses ?? readiness?.today_losses ?? 0
+  const dayWins = trades.wins ?? readiness?.today_wins ?? 0
+  const dayTrades = trades.today ?? readiness?.today_trades ?? '—'
+  const dayMax = trades.max ?? readiness?.max_trades_per_day ?? '—'
+  const dayConsec = readiness?.consecutive_losses ?? 0
+  const maxConsec = readiness?.max_consecutive_losses ?? '—'
+  const maxTradesNum = Number(dayMax)
+  const maxConsecNum = Number(maxConsec)
+  const tradesLeft = trades.remaining != null
+    ? Number(trades.remaining)
+    : (Number.isFinite(maxTradesNum) ? Math.max(0, maxTradesNum - Number(dayTrades || 0)) : null)
+  const consecLeft = Number.isFinite(maxConsecNum) ? Math.max(0, maxConsecNum - Number(dayConsec || 0)) : null
+  const todayPnl = readiness?.today_pnl ?? null
+  const todayCharges = readiness?.today_charges ?? null
+  const maxDailyLoss = readiness?.max_daily_loss ?? null
+  const lossRoom = readiness?.loss_room ?? null
+  const lossUtil = Number(readiness?.loss_utilization_pct ?? 0)
+  const cooldown = readiness?.reentry_cooldown ?? null
+  const cooldownActive = cooldown?.active === true
+  const cooldownWait = cooldownActive ? Math.max(1, Math.ceil(Number(cooldown.remaining_seconds ?? 0))) : 0
+  const openPosition = (readiness?.open_positions_risk ?? [])[0] ?? null
+  const openStopPct = openPosition && openPosition.current_price > 0 && openPosition.effective_stop != null
+    ? Math.round(((openPosition.current_price - openPosition.effective_stop) / openPosition.current_price) * 10000) / 100
+    : null
+  const snapshotAt = readiness?.snapshot_at ?? null
+  const snapshotAge = readiness?.snapshot_age_seconds ?? null
+  const mismatch = Boolean(agentStatus && readiness && (
+    (agentStatus.mode && readiness.mode && agentStatus.mode !== readiness.mode)
+    || (trades.today != null && readiness.today_trades != null && Number(trades.today) !== Number(readiness.today_trades))
+    || (trades.wins != null && Number(trades.wins) !== Number(readiness.today_wins ?? 0))
+    || (trades.losses != null && Number(trades.losses) !== Number(readiness.today_losses ?? 0))
+  ))
   const paperMode = readiness?.mode ?? agentStatus?.mode
   const signalQuorum = diagnostics.signal_quorum ?? {}
   const families = diagnostics.signal_families ?? []
@@ -226,6 +264,14 @@ export default function TradeReadinessChecklist({ readiness, readinessError, age
     : String(finalDecision.status ?? '').toUpperCase().includes('AFFORD')
       ? 'FAIL'
       : 'WARNING'
+  const extension = readiness?.overextension?.[selectedSide] ?? null
+  const extensionStatus = !extension ? 'PENDING' : extension.warning ? 'WARNING' : 'PASS'
+  const extensionValue = extension
+    ? `${fmtPct(extension.pct_above_close)} close · ${fmtPct(extension.pct_above_vwap)} VWAP`
+    : '—'
+  const extensionTitle = extension
+    ? `${selectedSide} premium ₹${formatNumber(extension.premium)} vs last candle close ₹${formatNumber(extension.last_close)} (${fmtPct(extension.pct_above_close)}) and VWAP ₹${formatNumber(extension.vwap)} (${fmtPct(extension.pct_above_vwap)}). Warning if more than 5% above close or 25% above VWAP.`
+    : 'No option premium extension data yet.'
   const tradeLimitStatus = trades.remaining == null
     ? 'WARNING'
     : trades.remaining <= 0
@@ -240,6 +286,16 @@ export default function TradeReadinessChecklist({ readiness, readinessError, age
     ? 'Limited'
     : String(historySync?.status ?? historyBackfill?.status ?? 'Pending').replaceAll('_', ' ').toLowerCase()
 
+  const riskBlockers = []
+  if (readiness?.risk_halted) riskBlockers.push(`Trading is halted: ${readiness.risk_halt_reason || 'risk halt'}.`)
+  if (readiness?.daily_loss_breached) riskBlockers.push(`Daily loss limit reached (${formatMoney(todayPnl)} of ${formatMoney(maxDailyLoss)}).`)
+  if (Number.isFinite(maxTradesNum) && Number(dayTrades) >= maxTradesNum) riskBlockers.push(`Daily trade cap reached (${dayTrades}/${dayMax}).`)
+  if (Number.isFinite(maxConsecNum) && Number(dayConsec) >= maxConsecNum) riskBlockers.push(`Consecutive-loss limit reached (${dayConsec}/${maxConsec}).`)
+  if (readiness?.reentry_blocked_for_day) riskBlockers.push('Re-entry after a stop exit is blocked for the day.')
+  if (cooldownActive) riskBlockers.push(`Re-entry cooldown: wait ${cooldownWait}s.`)
+  const riskReason = statusOf(risk) === 'FAIL'
+    ? (riskBlockers[0] ?? 'Risk controls block execution.')
+    : (cooldownActive ? `Re-entry cooldown: wait ${cooldownWait}s.` : null)
   const blockerReasons = unique([
     ...(finalDecision.rejection_reasons ?? []).map((reason) => compactReason(
       reason, signalQuorum, readyIndicators, indicatorDiagnostics.length,
@@ -249,7 +305,7 @@ export default function TradeReadinessChecklist({ readiness, readinessError, age
       ? `Indicators ${readyIndicators}/${indicatorDiagnostics.length} ready.`
       : null,
     technicalCount === 0 && scannedCount > 0 ? 'No technically eligible option.' : null,
-    statusOf(risk) === 'FAIL' ? 'Risk controls block execution.' : null,
+    riskReason,
     statusOf(niftyQuote) === 'FAIL' || statusOf(niftyCandles) === 'FAIL'
       ? 'NIFTY market data is unavailable or stale.'
       : null,
@@ -271,6 +327,7 @@ export default function TradeReadinessChecklist({ readiness, readinessError, age
     { label: 'Rate limiter', value: historyLimiter?.details },
     { label: 'History sync', value: historySync?.reason ?? historySync?.last_api_error },
     { label: 'Volume sync', value: diagnostics.volume_sync?.scope ?? diagnostics.volume_sync?.reason },
+    { label: 'Readiness age', value: snapshotAge == null ? null : `${snapshotAge}s` },
     ...indicatorDiagnostics.map((item) => ({
       label: `${item.symbol} (${item.instrument_token})`,
       value: `${item.readiness_status} · ${item.candle_count}/${item.required_candle_count ?? '—'} candles · ${item.reason ?? 'Ready'}`,
@@ -280,7 +337,9 @@ export default function TradeReadinessChecklist({ readiness, readinessError, age
     label: `${family.family} · ${family.direction} · ${family.status}`,
     value: [...(family.reasons ?? []), `Confidence ${formatNumber(family.confidence)}`].join(' · '),
   }))
-  const selectionDiagnostics = ['CE', 'PE'].flatMap((side) => {
+  const selectionDiagnostics = [
+    { label: 'Premium extension', value: extensionTitle },
+    ...['CE', 'PE'].flatMap((side) => {
     const data = optionSelection[side] ?? {}
     return [
       { label: `${side} selection`, value: data.execution_reason ?? data.selection?.reason },
@@ -290,18 +349,26 @@ export default function TradeReadinessChecklist({ readiness, readinessError, age
         value: `${candidate.status} · ${candidate.affordability_status} · ${contractDiagnostic(candidate)}`,
       })),
     ]
-  })
+    }),
+  ]
   const riskDiagnostics = [
     { label: 'Risk controls', value: risk?.details },
-    { label: 'Consecutive losses', value: `${readiness?.consecutive_losses ?? '—'}/${readiness?.max_consecutive_losses ?? '—'}` },
-    { label: 'Open positions', value: String(agentStatus?.positions?.length ?? '—') },
+    { label: 'Today P&L', value: formatMoney(todayPnl) },
+    { label: 'Charges today', value: formatMoney(todayCharges) },
+    { label: 'Loss room left', value: `${formatMoney(lossRoom)} of ${formatMoney(maxDailyLoss)} (${formatNumber(lossUtil)}% used)` },
+    { label: 'Trades left', value: tradesLeft == null ? null : String(tradesLeft) },
+    { label: 'Consecutive-loss slots left', value: consecLeft == null ? null : String(consecLeft) },
+    { label: 'Cooldown', value: cooldown ? (cooldown.active ? `Active · wait ${cooldownWait}s after ${cooldown.exit_reason || 'stop exit'}` : (cooldown.enabled ? 'Clear' : 'Disabled (0 minutes). Re-entry can occur on the same tick as an exit.')) : null },
+    { label: 'Open position risk', value: openPosition ? `${openPosition.symbol ?? 'Open position'} · entry ₹${formatNumber(openPosition.entry_price)} · current ₹${formatNumber(openPosition.current_price)} · stop ₹${formatNumber(openPosition.effective_stop)} · P&L ${formatMoney(openPosition.unrealised_pnl)}` : 'No open position.' },
+    { label: 'Source check', value: mismatch ? 'Mismatch between readiness and agent status.' : 'Match' },
     { label: 'Mode / live arm', value: `${String(paperMode ?? 'unknown').toUpperCase()} · ${liveArmed ? 'ARMED' : 'DISARMED'}` },
   ]
   const finalDiagnostics = [
     { label: 'Backend eligibility', value: finalEligibility?.details },
     { label: 'Decision status', value: finalDecision.status },
     { label: 'Backend blockers', value: (finalDecision.rejection_reasons ?? []).join(' · ') },
-    { label: 'Readiness updated', value: readiness?.generated_at },
+    { label: 'Scanner snapshot', value: snapshotAt },
+    { label: 'Readiness read', value: readiness?.checked_at },
     { label: 'Read error', value: readinessError?.message },
   ]
 
@@ -326,6 +393,14 @@ export default function TradeReadinessChecklist({ readiness, readinessError, age
             status={historyResult}
             value={historySummary}
           />
+          {snapshotAge != null && snapshotAge > 60 && (
+            <CheckRow
+              label="Updated"
+              status="WARNING"
+              value={`${snapshotAge}s ago`}
+              title={snapshotAt ? `Scanner snapshot at ${new Date(snapshotAt).toLocaleTimeString('en-GB', { hour12: false })} IST` : undefined}
+            />
+          )}
         </Section>
 
         <Section title="STRATEGY" status={strategySectionStatus} diagnostics={strategyDiagnostics}>
@@ -343,6 +418,7 @@ export default function TradeReadinessChecklist({ readiness, readinessError, age
 
         <Section title="OPTION SELECTION" status={optionSectionStatus} diagnostics={selectionDiagnostics}>
           <CheckRow label="Selected" status={selectionStatus} value={selectedValue} />
+          <CheckRow label="Extension" status={extensionStatus} value={extensionValue} title={extensionTitle} />
           <CheckRow
             label="Aff./tech"
             status={affTechStatus}
@@ -354,10 +430,49 @@ export default function TradeReadinessChecklist({ readiness, readinessError, age
         <Section title="RISK & EXECUTION" status={riskSectionStatus} diagnostics={riskDiagnostics}>
           <CheckRow
             label="Risk/day"
-            status={sectionStatus(riskResult, tradeLimitStatus)}
-            value={`${readiness?.consecutive_losses ?? '—'}/${readiness?.max_consecutive_losses ?? '—'} · ${trades.today ?? '—'}/${trades.max ?? '—'}`}
-            title={`${readiness?.consecutive_losses ?? '—'}/${readiness?.max_consecutive_losses ?? '—'} consecutive losses · ${trades.today ?? '—'}/${trades.max ?? '—'} daily trades`}
+            status={pendingReadiness ? 'WARNING' : sectionStatus(riskResult, tradeLimitStatus)}
+            value={pendingReadiness ? 'Pending scan' : (
+              <>
+                <span style={{ color: 'var(--red)' }}>{dayLosses}L</span>/
+                <span style={{ color: 'var(--green)' }}>{dayWins}W</span>{' '}
+                · <span style={{ color: 'var(--orange)' }}>{dayTrades}/{dayMax}</span>{' '}
+                · C{dayConsec}/{maxConsec}
+              </>
+            )}
+            title={pendingReadiness
+              ? 'No scanner snapshot yet. Risk counts appear after the next scan.'
+              : `${dayLosses} losses / ${dayWins} wins today · ${dayTrades}/${dayMax} daily trades (${tradesLeft ?? '—'} left) · ${dayConsec}/${maxConsec} consecutive losses (${consecLeft ?? '—'} slots left)`}
           />
+          <CheckRow
+            label="Loss left"
+            status={readiness?.daily_loss_breached ? 'FAIL' : lossUtil >= 80 ? 'WARNING' : lossRoom == null ? 'PENDING' : 'PASS'}
+            value={formatMoney(lossRoom)}
+            title={`Day P&L ${formatMoney(todayPnl)} · max daily loss ${formatMoney(maxDailyLoss)} · ${formatNumber(lossUtil)}% of limit used · charges today ${formatMoney(todayCharges)}`}
+          />
+          {cooldownActive && (
+            <CheckRow
+              label="Cooldown"
+              status="WARNING"
+              value={`${cooldownWait}s left`}
+              title={`Re-entry cooldown after ${cooldown.exit_reason || 'stop exit'}: wait ${cooldownWait}s.`}
+            />
+          )}
+          {openPosition && (
+            <CheckRow
+              label="Open pos"
+              status={openStopPct != null && openStopPct < 2 ? 'WARNING' : 'PASS'}
+              value={`₹${formatNumber(openPosition.current_price)} · stop ${openStopPct == null ? '—' : `${formatNumber(openStopPct)}%`}`}
+              title={`${openPosition.symbol ?? 'Open position'} · entry ₹${formatNumber(openPosition.entry_price)} · current ₹${formatNumber(openPosition.current_price)} · stop ₹${formatNumber(openPosition.effective_stop)} · P&L ${formatMoney(openPosition.unrealised_pnl)}`}
+            />
+          )}
+          {mismatch && (
+            <CheckRow
+              label="Sources"
+              status="FAIL"
+              value="Mismatch"
+              title="Readiness and agent status disagree on mode or trade counts. Refresh before you trust these numbers."
+            />
+          )}
           <CheckRow
             label="Mode"
             status={modeResult}
