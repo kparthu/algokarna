@@ -973,3 +973,245 @@ input, select, textarea { font-size: 16px !important; }
 .ledger-opening { color: var(--steel); }
 .ledger-legacy_reserve { color: var(--orange); }
 .ledger-note { margin-top: 10px; }
+
+/* ------------------------------------------------------------------ */
+/* Mobile side panels: left menu and right status drawers             */
+/* ------------------------------------------------------------------ */
+
+.mobile-dock-btn {
+  display: none;
+  align-items: center;
+  height: 32px;
+  padding: 0 10px;
+  border: 1px solid rgba(150, 172, 179, 0.24);
+  background: linear-gradient(180deg, #1d2426, #0e1416);
+  color: var(--steel);
+  font-family: var(--cond);
+  font-size: 13px;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.mobile-dock-btn:hover,
+.mobile-dock-btn:focus-visible {
+  color: var(--orange);
+  border-color: rgba(247, 148, 29, 0.5);
+  outline: none;
+}
+@media (max-width: 1180px) {
+  .mobile-dock-btn { display: inline-flex; }
+}
+
+.mobile-dock-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 100;
+  display: flex;
+  overscroll-behavior: contain;
+}
+.mobile-dock-overlay--left { justify-content: flex-start; }
+.mobile-dock-overlay--right { justify-content: flex-end; }
+.mobile-dock-bg {
+  position: absolute;
+  inset: 0;
+  border: 0;
+  padding: 0;
+  background: rgba(3, 7, 8, 0.78);
+  backdrop-filter: blur(4px);
+  cursor: pointer;
+}
+.mobile-dock {
+  position: relative;
+  z-index: 1;
+  display: flex;
+  flex-direction: column;
+  width: min(380px, 92vw);
+  height: 100%;
+  overflow: hidden;
+  background: linear-gradient(180deg, rgba(16, 24, 27, 0.99), rgba(7, 12, 14, 0.99));
+  border-right: 1px solid rgba(150, 172, 179, 0.22);
+  box-shadow: 0 0 40px rgba(0, 0, 0, 0.6);
+}
+.mobile-dock--right {
+  border-right: 0;
+  border-left: 1px solid rgba(150, 172, 179, 0.22);
+}
+.mobile-dock-head {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 12px;
+  border-bottom: 1px solid rgba(150, 172, 179, 0.16);
+  background: linear-gradient(90deg, rgba(247, 148, 29, 0.12), transparent 85%);
+}
+.mobile-dock-head .mono {
+  color: var(--orange);
+  font-size: 11px;
+  letter-spacing: 0.14em;
+}
+.mobile-dock-head .sheet-close { flex: 0 0 auto; }
+.mobile-dock-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  overflow-y: auto;
+  padding: 10px 12px 16px;
+}
+.mobile-dock-body .quick-stack {
+  flex: 0 0 auto;
+  overflow: visible;
+}
+.mobile-dock-body .trade-readiness-rail {
+  flex: 0 0 auto;
+  overflow: visible;
+}
+.mobile-dock-body .trc-scroll {
+  overflow: visible;
+}
+@media (max-width: 900px) {
+  /* styles.css hides the refresh button here, but the sprite rule
+     above is more specific; hide it again at this level. */
+  .cmd-right .cmd-refresh { display: none; }
+}
+/* On small screens, the long page description pushes the working data
+   below the fold, so hide it and keep the title and actions. */
+@media (max-width: 700px) {
+  .page-sub { display: none; }
+  /* Keep title and actions on one row when they fit; they wrap only
+     when the phone is too narrow for both. */
+  .page-head {
+    flex-direction: row;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px 10px;
+    padding-bottom: 6px;
+  }
+  .page-head-copy { flex: 0 1 auto; min-width: 0; }
+  .page-actions {
+    justify-content: flex-start;
+    gap: 6px;
+  }
+  .page-actions .angle-btn,
+  .page-actions .ghost-btn {
+    height: 28px;
+    padding: 0 9px;
+  }
+}
+/* Phones: drop the eyebrow line so the title and actions can share one
+   row on most pages and the header takes less height. */
+@media (max-width: 520px) {
+  .page-head .page-eyebrow { display: none; }
+  .page-head .page-title {
+    font-size: 22px !important;
+    white-space: nowrap;
+  }
+}
+@media (max-width: 520px) {
+  .mobile-dock-btn {
+    height: 28px;
+    padding: 0 7px;
+    font-size: 12px;
+  }
+  .cmd-bar .cmd-metric { display: none; }
+  .cmd-right { gap: 8px; }
+  /* Long plate titles plus the right-hand stamp used to run off the
+     right edge on phones; let the header wrap instead. */
+  .plate-head { flex-wrap: wrap; gap: 4px 8px; }
+  .plate-title { white-space: normal; line-height: 1.15; }
+}
+@media (max-width: 380px) {
+  .cmd-bar { gap: 4px; }
+  .cmd-left,
+  .cmd-right { gap: 4px; }
+  .cmd-chip { padding: 3px 5px; letter-spacing: 0.06em; }
+  .mobile-dock-btn {
+    padding: 0 5px;
+    font-size: 11px;
+    letter-spacing: 0.04em;
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* Top section menu: compact, touch-scrollable bar on small screens   */
+/* ------------------------------------------------------------------ */
+
+@media (max-width: 1180px) {
+  .context-nav {
+    -webkit-overflow-scrolling: touch;
+    overscroll-behavior-x: contain;
+    scroll-snap-type: x proximity;
+    padding-right: 8px;
+  }
+  .context-btn,
+  .context-more {
+    scroll-snap-align: start;
+  }
+}
+
+/* Sprite frame: 141.75 x 53.8125 (ratio 2.634). Positions are frame
+   width steps: 0, -W, -2W. Scale height, width and negative overlap
+   (0.15W) together so every frame stays aligned. */
+@media (max-width: 900px) {
+  .console { grid-template-rows: auto 48px minmax(0, 1fr) auto; }
+  .context-nav {
+    height: 46px;
+    align-self: center;
+  }
+  .context-btn,
+  .context-more {
+    width: 121.17px;
+    min-width: 121.17px;
+    flex-basis: 121.17px;
+    height: 46px;
+    padding: 0 12px 0 14px;
+    background-size: 363.5px 46px;
+  }
+  .context-btn { margin-right: -18.18px; }
+  .context-btn:hover,
+  .context-more:hover { background-position: -121.17px 0; }
+  .context-btn.active,
+  .context-btn:active,
+  .context-more:active { background-position: -242.34px 0; }
+  .context-icon,
+  .context-more > span:first-child { transform: translate(-4px, -8.55px) scale(0.68); }
+  .context-copy { transform: translateX(-6px); }
+  .context-nav .context-label {
+    margin-top: -8.55px;
+    font-size: 11px;
+  }
+}
+
+@media (max-width: 520px) {
+  .console { grid-template-rows: auto 44px minmax(0, 1fr) auto; }
+  .context-nav {
+    height: 42px;
+    align-self: center;
+  }
+  .context-btn,
+  .context-more {
+    width: 110.63px;
+    min-width: 110.63px;
+    flex-basis: 110.63px;
+    height: 42px;
+    padding: 0 10px 0 12px;
+    background-size: 331.9px 42px;
+  }
+  .context-btn { margin-right: -16.59px; }
+  .context-btn:hover,
+  .context-more:hover { background-position: -110.63px 0; }
+  .context-btn.active,
+  .context-btn:active,
+  .context-more:active { background-position: -221.26px 0; }
+  .context-icon,
+  .context-more > span:first-child { transform: translate(-4px, -7.8px) scale(0.62); }
+  .context-copy { transform: translateX(-5px); }
+  .context-nav .context-label {
+    margin-top: -7.8px;
+    font-size: 10.5px;
+  }
+}

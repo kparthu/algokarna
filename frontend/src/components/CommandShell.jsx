@@ -261,7 +261,7 @@ function PnlPlate({ agentStatus, summary }) {
   )
 }
 
-function CommandBar({ summary, health, config, refresh, error, logout }) {
+function CommandBar({ summary, health, config, refresh, error, logout, mobilePanel, onOpenPanel }) {
   const { status: agentStatus, connected, setPendingMode, refresh: refreshAgent } = useAgentStream()
   const [modeBusy, setModeBusy] = useState(false)
   const [modeError, setModeError] = useState(null)
@@ -348,6 +348,24 @@ function CommandBar({ summary, health, config, refresh, error, logout }) {
     <footer className="cmd-bar">
       <div className="cmd-group cmd-left">
         <span className={`cmd-chip ${live ? 'good' : 'warn'}`}>{live ? 'LIVE' : 'PAPER'} MODE</span>
+        <button
+          type="button"
+          className="mobile-dock-btn"
+          onClick={() => onOpenPanel('left')}
+          aria-expanded={mobilePanel === 'left'}
+          aria-label="Open systems and module menu"
+        >
+          MENU
+        </button>
+        <button
+          type="button"
+          className="mobile-dock-btn"
+          onClick={() => onOpenPanel('right')}
+          aria-expanded={mobilePanel === 'right'}
+          aria-label="Open P&L and trade readiness"
+        >
+          STATUS
+        </button>
       </div>
       <div className="cmd-group cmd-center">
         <span className="cmd-status">EXECUTION <b>{live ? 'LIVE' : 'SIMULATED'}</b></span>
@@ -450,14 +468,6 @@ function CommandBar({ summary, health, config, refresh, error, logout }) {
 }
 
 function ModuleOverlay({ onClose, mode }) {
-  useEffect(() => {
-    const onKey = (event) => {
-      if (event.key === 'Escape') onClose()
-    }
-    window.addEventListener('keydown', onKey)
-    return () => window.removeEventListener('keydown', onKey)
-  }, [onClose])
-
   return (
     <div className="module-overlay" role="dialog" aria-modal="true" aria-label="All modules">
       <button type="button" className="module-overlay-bg" onClick={onClose} aria-label="Close module index" />
@@ -565,9 +575,22 @@ function ConsoleFrame() {
   const location = useLocation()
   const now = useIstClock(1000)
   const [indexOpen, setIndexOpen] = useState(false)
+  const [mobilePanel, setMobilePanel] = useState(null)
   useEffect(() => {
     setIndexOpen(false)
+    setMobilePanel(null)
   }, [location.pathname])
+
+  useEffect(() => {
+    if (!mobilePanel && !indexOpen) return undefined
+    const onKey = (event) => {
+      if (event.key !== 'Escape') return
+      setMobilePanel(null)
+      setIndexOpen(false)
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [mobilePanel, indexOpen])
 
   const handleLogout = async () => {
     await logout()
@@ -623,7 +646,57 @@ function ConsoleFrame() {
         refresh={refresh}
         error={error}
         logout={handleLogout}
+        mobilePanel={mobilePanel}
+        onOpenPanel={setMobilePanel}
       />
+
+      {mobilePanel && (
+        <div
+          className={`mobile-dock-overlay mobile-dock-overlay--${mobilePanel}`}
+          role="dialog"
+          aria-modal="true"
+          aria-label={mobilePanel === 'left' ? 'Systems and module menu' : 'P&L and trade readiness'}
+        >
+          <button
+            type="button"
+            className="mobile-dock-bg"
+            onClick={() => setMobilePanel(null)}
+            aria-label="Close panel"
+          />
+          <div id={`mobile-dock-${mobilePanel}`} className={`mobile-dock mobile-dock--${mobilePanel}`}>
+            <header className="mobile-dock-head">
+              <span className="mono">
+                {mobilePanel === 'left' ? 'SYSTEMS · MODULE MENU' : 'STATUS · READINESS'}
+              </span>
+              <button type="button" className="sheet-close" onClick={() => setMobilePanel(null)} aria-label="Close">
+                ×
+              </button>
+            </header>
+            <div
+              className="mobile-dock-body"
+              onClick={(event) => {
+                if (event.target.closest('a')) setMobilePanel(null)
+              }}
+            >
+              {mobilePanel === 'left' ? (
+                <>
+                  <CoreSystems health={health} />
+                  <QuickStack mode={agentStatus?.mode} />
+                </>
+              ) : (
+                <>
+                  <PnlPlate agentStatus={agentStatus} summary={summary} />
+                  <TradeReadinessChecklist
+                    readiness={readiness}
+                    readinessError={readinessError}
+                    agentStatus={agentStatus}
+                  />
+                </>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
 
       {indexOpen && <ModuleOverlay onClose={() => setIndexOpen(false)} mode={agentStatus?.mode} />}
     </div>
