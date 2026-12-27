@@ -42,7 +42,10 @@ export default function Ledger() {
   const [notice, setNotice] = useState(null)
 
   const load = useCallback(async () => {
-    if (status?.mode !== 'paper') return
+    if (status?.mode !== 'paper') {
+      setLedger(null)
+      return
+    }
     setLoading(true)
     try {
       setLedger(await api.paperLedger())

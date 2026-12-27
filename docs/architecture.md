@@ -6,7 +6,7 @@ K.A.R.N.A. clean-room v2 is a local three-tier application:
 React + Vite UI (frontend/, port 5170)
         | REST /api + WebSocket /api/ws/live
         v
-Node.js + Express API (backend/src, port 8000)
+Node.js + Express API (backend/src, port 8787)
         | pg pool / SQL migrations
         v
 PostgreSQL database karna_rebuild (127.0.0.1:5433)

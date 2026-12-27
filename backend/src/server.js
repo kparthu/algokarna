@@ -6,6 +6,7 @@ import { startSchedulers, stopSchedulers } from './services/scheduler.service.js
 import { closePool, ping } from './db.js';
 import { logEvent } from './services/audit.service.js';
 import { flushTickQueue } from './services/market/tick.service.js';
+import { applyStartupMode } from './services/execution/execution.service.js';
 
 assertSafeConfig();
 
@@ -20,6 +21,14 @@ server.listen(config.apiPort, config.apiHost, async () => {
     console.log(`[karna] PostgreSQL connected (${db.latencyMs}ms)`);
   } catch (error) {
     console.error('[karna] PostgreSQL is not reachable:', error.message);
+  }
+  const startupMode = await applyStartupMode();
+  if (startupMode?.ok && startupMode.mode === 'live') {
+    console.log('[karna] startup mode LIVE is armed from KARNA_START_IN_LIVE=true');
+  } else if (startupMode?.ok && startupMode.mode === 'paper') {
+    console.log('[karna] startup mode PAPER from KARNA_START_IN_LIVE=false');
+  } else if (startupMode) {
+    console.error(`[karna] startup mode failed; current mode is ${String(startupMode.mode).toUpperCase()}: ${startupMode.error}`);
   }
   startSchedulers();
   void logEvent('info', 'system', `K.A.R.N.A. clean-room backend started (${config.environment}).`);

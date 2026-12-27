@@ -11,6 +11,7 @@ import { riskRouter, paperRouter, liveRouter, journalRouter } from './routes/tra
 import { reportsRouter, backtestRouter, strategiesRouter, learningRouter, intelligenceRouter, chatRouter, transcriptsRouter } from './routes/analytics.routes.js';
 import { publicRouter, dashboardRouter, systemRouter, healthRouter } from './routes/system.routes.js';
 import { getPendingLocalNotifications, ackLocalNotifications } from './services/notification.service.js';
+import { resolveActiveMode } from './services/modeScope.service.js';
 
 function isLocalControlRequest(req) {
   const token = process.env.KARNA_LOCAL_CONTROL_TOKEN || '';
@@ -57,8 +58,9 @@ export function createApp() {
       res.status(404).json({ detail: 'Not found.' });
       return;
     }
-    const notifications = await getPendingLocalNotifications(req.query.limit);
-    res.json({ notifications });
+    const mode = await resolveActiveMode();
+    const notifications = await getPendingLocalNotifications(req.query.limit, mode);
+    res.json({ mode, notifications });
   }));
 
   app.post('/api/local/notifications/ack', asyncRoute(async (req, res) => {

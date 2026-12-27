@@ -1,12 +1,11 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { GhostButton, Matrix, PageHead, Plate, Readout, StatusTag } from '../ui'
 import { api } from '../api'
 import { errorText } from '../errors'
 import { useCommandData } from '../data'
+import { useModeTransition } from '../modeTransition'
 
 const NUMERIC_FIELDS = [
-  ['max_capital_per_trade', 'MAX CAPITAL / TRADE'],
-  ['max_daily_loss', 'MAX DAILY LOSS'],
   ['risk_per_trade_pct', 'RISK / TRADE % (HARD CAP 10)'],
   ['stop_loss_pct', 'STOP LOSS % (MINIMUM)'],
   ['stop_atr_multiplier', 'STOP ATR MULTIPLIER'],
@@ -41,7 +40,12 @@ function money(value) {
 
 export default function Risk() {
   const { config, summary } = useCommandData()
-  const liveEnabled = config?.live_trading_enabled && summary?.mode?.toLowerCase() === 'live'
+  const { consumeRiskPrefetch } = useModeTransition()
+  const activeMode = summary?.mode?.toLowerCase() === 'live'
+    ? 'live'
+    : summary?.mode?.toLowerCase() === 'paper' ? 'paper' : null
+  const mode = activeMode ?? 'paper'
+  const liveEnabled = config?.live_trading_enabled && mode === 'live'
   const [exposure, setExposure] = useState(null)
   const [performance, setPerformance] = useState(null)
   const [form, setForm] = useState(null)
@@ -50,23 +54,46 @@ export default function Risk() {
   const [error, setError] = useState(null)
   const [notice, setNotice] = useState(null)
 
+  const modeRef = useRef(activeMode)
+  modeRef.current = activeMode
+
   const load = useCallback(async () => {
+    if (!activeMode) return
     try {
+      const cached = consumeRiskPrefetch(activeMode)
+      if (cached) {
+        if (modeRef.current !== mode) return
+        setExposure(cached.exposure)
+        setPerformance(cached.performance)
+        setForm((current) => current ?? cached.limits)
+        setError(null)
+        return
+      }
       const [limits, state, perf] = await Promise.all([
-        api.riskLimits(),
-        api.riskExposure(),
-        api.riskPerformance('paper').catch(() => null),
+        api.riskLimits(activeMode),
+        api.riskExposure(activeMode),
+        api.riskPerformance(activeMode).catch(() => null),
       ])
+      if (modeRef.current !== activeMode) return
+      if (state?.mode && state.mode !== activeMode) return
+      if (perf?.mode && perf.mode !== activeMode) return
       setExposure(state)
       setPerformance(perf)
       setForm((current) => current ?? limits)
       setError(null)
     } catch (cause) {
+      if (modeRef.current !== activeMode) return
       setError(errorText(cause, 'Risk state could not be loaded.'))
     }
-  }, [])
+  }, [activeMode, consumeRiskPrefetch])
 
   useEffect(() => {
+    // Drop the previous mode's values before the new mode is loaded.
+    setExposure(null)
+    setPerformance(null)
+    setForm(null)
+    setError(null)
+    setNotice(null)
     load()
     const timer = window.setInterval(load, 20000)
     return () => window.clearInterval(timer)
@@ -77,7 +104,14 @@ export default function Risk() {
     setError(null)
     setNotice(null)
     try {
-      const updated = await api.updateRiskLimits(form)
+      const payload = {}
+      for (const [key] of [...NUMERIC_FIELDS, ...INTEGER_FIELDS]) {
+        if (form?.[key] !== undefined) payload[key] = form[key]
+      }
+      if (form?.trailing_mode !== undefined) payload.trailing_mode = form.trailing_mode
+      if (form?.eod_exit_time !== undefined) payload.eod_exit_time = form.eod_exit_time
+      const updated = await api.updateRiskLimits(payload, mode)
+      if (modeRef.current !== mode) return
       setForm(updated)
       await load()
       setNotice('Risk limits saved. Hard risk limits cannot be exceeded.')
@@ -94,7 +128,7 @@ export default function Risk() {
     setNotice(null)
     try {
       const halted = exposure?.halted
-      await api.setHalt(!halted, halted ? '' : reason)
+      await api.setHalt(!halted, halted ? '' : reason, mode)
       setReason('')
       await load()
       setNotice(halted ? 'Trading resumed.' : 'Emergency halt engaged.')
@@ -126,7 +160,7 @@ export default function Risk() {
     setBusy('snapshot')
     setError(null)
     try {
-      setPerformance(await api.riskPerformanceSnapshot('paper'))
+      setPerformance(await api.riskPerformanceSnapshot(mode))
       setNotice('Performance snapshot saved.')
     } catch (cause) {
       setError(errorText(cause))
@@ -152,7 +186,7 @@ export default function Risk() {
       <PageHead
         eyebrow="PORTFOLIO & RISK · RM-10"
         title="PORTFOLIO & RISK"
-        sub="Capital, exposure and the limits enforced by the paper-trading engine. The risk engine is authoritative and runs server-side at decision time and again at execution time."
+        sub="Risk percentages and trading rules are shared across PAPER and LIVE. Capital and calculated amounts use only the active trading mode. The risk engine runs server-side at decision time and again at execution time."
         actions={
           <>
             <StatusTag status={exposure?.halted ? 'offline' : 'online'} text={exposure?.halted ? 'HALTED' : 'ACTIVE'} />
@@ -167,6 +201,9 @@ export default function Risk() {
       {exposure?.breaches?.length > 0 && (
         <p className="notice bad">Breaches: {exposure.breaches.join(' ')}</p>
       )}
+      {exposure?.mode === 'live' && exposure?.capital_available === false && (
+        <p className="notice bad">Live capital is unavailable from Angel One RMS. Live risk limits are not calculated from paper capital, and live entries are blocked until a live balance is available.</p>
+      )}
 
       <div className="two-col">
         <Plate title="KILL SWITCH" code="EMERGENCY">
@@ -175,7 +212,7 @@ export default function Risk() {
               ? `Trading is halted: ${exposure.halt_reason || 'no reason recorded'}.`
               : (exposure?.emergency_lock?.active
                 ? `Emergency risk lock active: ${exposure.emergency_lock.reason}`
-                : 'No halt is active. Engaging it blocks every new paper order until resumed.')}
+                : 'No halt is active. Engaging it blocks every new entry until resumed.')}
           </p>
           <label className="field">
             <span>REASON (REQUIRED TO HALT OR LOCK)</span>
@@ -221,6 +258,12 @@ export default function Risk() {
             <p className="plate-note">Loading limits…</p>
           ) : (
             <>
+              <Matrix
+                rows={[
+                  ['Max capital / trade (derived from capital)', money(limits?.max_capital_per_trade ?? form.max_capital_per_trade)],
+                  ['Max daily loss (derived from capital)', money(limits?.max_daily_loss ?? form.max_daily_loss)],
+                ]}
+              />
               <div className="form-grid" style={{ alignItems: 'end' }}>
                 {NUMERIC_FIELDS.map(([key, label]) => (
                   <label className="field" key={key}>
@@ -276,7 +319,7 @@ export default function Risk() {
         </Plate>
       </div>
 
-      <Plate title="EXPOSURE" code="PAPER">
+      <Plate title="EXPOSURE" code={mode.toUpperCase()}>
         <div className="metric-row">
           <Readout label="EQUITY" value={money(exposure?.account?.equity)} />
           <Readout label="AVAILABLE CASH" value={money(exposure?.account?.available_cash)} />

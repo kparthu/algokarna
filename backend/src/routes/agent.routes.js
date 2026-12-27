@@ -8,6 +8,7 @@ import {
 import { setMode } from '../services/execution/execution.service.js';
 import { closePosition, getRecentDecisions } from '../services/execution/execution.service.js';
 import { recentEvents } from '../services/audit.service.js';
+import { resolveActiveMode } from '../services/modeScope.service.js';
 
 const router = Router();
 
@@ -16,8 +17,7 @@ router.get('/status', requireAuth, asyncRoute(async (_req, res) => {
 }));
 
 router.get('/scanner', requireAuth, asyncRoute(async (_req, res) => {
-  const { getMode } = await import('../services/execution/execution.service.js');
-  const mode = await getMode();
+  const mode = await resolveActiveMode();
   if (lastScannerSnapshotMode() !== mode) clearScannerSnapshot();
   let scanner = lastScannerSnapshot();
   if (!scanner) {
@@ -52,19 +52,22 @@ router.post('/cycle', requireAuth, requireCsrf, asyncRoute(async (_req, res) => 
 }));
 
 router.get('/decisions', requireAuth, asyncRoute(async (_req, res) => {
-  res.json({ decisions: await getRecentDecisions(100) });
+  const mode = await resolveActiveMode();
+  res.json({ mode, decisions: await getRecentDecisions(100, mode) });
 }));
 
 router.get('/activity', requireAuth, asyncRoute(async (_req, res) => {
-  res.json({ activity: await recentEvents(100) });
+  const mode = await resolveActiveMode();
+  res.json({ mode, activity: await recentEvents(100, mode) });
 }));
 
 router.post('/positions/:id/exit', requireAuth, requireCsrf, asyncRoute(async (req, res) => {
+  const mode = await resolveActiveMode(req.body?.mode);
   const position = await closePosition(Number(req.params.id), {
-    reason: 'MANUAL_EXIT',
-    mode: req.body?.mode || null,
+    reason: req.body?.reason || 'MANUAL_EXIT',
+    mode,
   });
-  res.json({ ok: true, position });
+  res.json({ ok: true, mode, position });
 }));
 
 export default router;

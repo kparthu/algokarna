@@ -5,6 +5,7 @@ import {
   login, revokeSession, setAuthCookies, clearAuthCookies,
 } from '../services/auth.service.js';
 import { requireFields } from '../lib/validate.js';
+import { config } from '../config.js';
 
 const router = Router();
 
@@ -23,7 +24,7 @@ router.post('/login', asyncRoute(async (req, res) => {
 
 router.get('/session', asyncRoute(async (req, res) => {
   if (!req.session) {
-    res.json({ authenticated: false });
+    res.json({ authenticated: false, boot_id: config.bootId });
     return;
   }
   res.json({
@@ -32,6 +33,7 @@ router.get('/session', asyncRoute(async (req, res) => {
     auth_method: req.session.auth_method,
     expires_at: new Date(req.session.expires_at).toISOString(),
     csrf_token: req.cookies?.['karna_csrf'] ? decodeURIComponent(req.cookies['karna_csrf']) : null,
+    boot_id: config.bootId,
   });
 }));
 

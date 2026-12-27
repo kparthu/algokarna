@@ -492,7 +492,7 @@ export async function runBacktest(body, actor = 'operator') {
   }
   // Empty or missing inputs fall back to the saved paper risk limits. They are
   // never replaced by hard-coded numbers.
-  const saved = await computeRiskLimits();
+  const saved = await computeRiskLimits('paper');
   const positive = (value, fallback) => (Number(value) > 0 ? Number(value) : fallback);
   const capital = positive(body.capital, saved.capital);
   const stopPct = positive(body.stop_loss_pct, saved.stop_loss_pct);
@@ -649,7 +649,7 @@ export async function getTrailingReadiness({ timeframe = '5m', execution_instrum
     error.status = 422;
     throw error;
   }
-  const saved = await computeRiskLimits();
+  const saved = await computeRiskLimits('paper');
   const instrument = await one(`SELECT symbol, expiry FROM instruments WHERE instrument_token = $1`, [token]);
   const coverageRow = await one(
     `SELECT count(*)::int AS candles,
@@ -816,7 +816,7 @@ export async function runTrailingComparison(body = {}, actor = 'operator') {
   let lotSize = instrument?.lot_size ? Number(instrument.lot_size) : 1;
   // Empty or missing inputs fall back to the saved paper risk limits. They are
   // never replaced by hard-coded numbers.
-  const saved = await computeRiskLimits();
+  const saved = await computeRiskLimits('paper');
   const positive = (value, fallback) => (Number(value) > 0 ? Number(value) : fallback);
   const capital = positive(body.capital, saved.capital);
   const stopPct = positive(body.stop_loss_pct, saved.stop_loss_pct);

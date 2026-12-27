@@ -239,7 +239,7 @@ const OptionOpportunity = memo(function OptionOpportunity({ side, data }) {
 
 export default function AgentTrading() {
   const { status, connected, error, refresh } = useAgentStream()
-  const { readiness } = useCommandData()
+  const { readiness: rawReadiness } = useCommandData()
   const [searchParams] = useSearchParams()
   const requested = searchParams.get('view')
   const view = VIEWS.includes(requested) ? requested : 'overview'
@@ -247,8 +247,10 @@ export default function AgentTrading() {
   const [actionError, setActionError] = useState(null)
   const [historyCount, setHistoryCount] = useState(null)
 
-  const mode = status?.mode ?? 'paper'
-  const positions = status?.positions ?? []
+  const mode = status?.mode === 'live' ? 'live' : status?.mode === 'paper' ? 'paper' : null
+  const activeMode = mode ?? 'paper'
+  const readiness = rawReadiness && mode && rawReadiness.mode === mode ? rawReadiness : null
+  const positions = (status?.positions ?? []).filter((row) => !row.mode || row.mode === activeMode)
   const trades = status?.trades ?? { today: 0, max: 0, remaining: 0 }
   const readinessMismatch = Boolean(status && readiness && (
     (status.mode && readiness.mode && status.mode !== readiness.mode)
@@ -258,8 +260,10 @@ export default function AgentTrading() {
   const indicatorDiagnostics = readiness?.option_indicator_diagnostics ?? []
   const capital = status?.capital ?? {}
   const market = status?.market ?? {}
-  const latestDecision = (status?.decisions ?? [])[0]
-  const scanner = status?.option_scanner
+  const modeDecisions = (status?.decisions ?? []).filter((row) => row.mode === activeMode)
+  const modeActivity = (status?.activity ?? []).filter((row) => !row.mode || row.mode === activeMode)
+  const latestDecision = modeDecisions[0]
+  const scanner = status?.option_scanner?.mode && status.option_scanner.mode !== activeMode ? null : status?.option_scanner
   const finalDecision = scanner?.final_decision
 
   const run = async (fn) => {
@@ -284,7 +288,7 @@ export default function AgentTrading() {
   if (view === 'option-scanner') {
     return (
       <OptionScanner
-        mode={mode}
+        mode={activeMode}
         streamConnected={connected}
         streamError={error}
         onRunCycle={() => run(() => api.agentCycle())}
@@ -303,7 +307,7 @@ export default function AgentTrading() {
           : 'The agent analyses the market, selects CE or PE, sizes the position, sets stop-loss and trailing stop, and decides when to exit. Manual entry is not available; only an emergency exit is permitted.'}
         actions={
           <>
-            <StatusTag status={mode === 'paper' ? 'pending' : 'offline'} text={mode === 'paper' ? 'PAPER' : 'LIVE'} />
+            <StatusTag status={activeMode === 'paper' ? 'pending' : 'offline'} text={activeMode === 'paper' ? 'PAPER' : 'LIVE'} />
             <StatusTag status={connected ? 'online' : 'stale'} text={connected ? 'STREAM LIVE' : 'RECONNECTING'} />
             <GhostButton onClick={() => run(() => api.agentCycle())} disabled={busy}>
               {busy ? 'WORKING' : 'RUN CYCLE'}
@@ -323,7 +327,7 @@ export default function AgentTrading() {
             <Readout label="MARKET DIRECTION" value={(market.direction ?? 'unknown').toUpperCase()} />
             <Readout label="TREND" value={(market.trend ?? 'unknown').toUpperCase()} />
             <Readout label="VOLATILITY" value={(market.volatility ?? 'unknown').toUpperCase()} />
-            <Readout label="MODE" value={mode.toUpperCase()} tone={mode === 'live' ? 'neg' : 'warn'} />
+            <Readout label="MODE" value={activeMode.toUpperCase()} tone={activeMode === 'live' ? 'neg' : 'warn'} />
             <Readout label="AGENT" value={status?.agent_state ?? 'PAUSED'} tone={status?.enabled ? 'pos' : 'warn'} />
           </div>
 
@@ -591,7 +595,7 @@ export default function AgentTrading() {
 
       {view === 'live-position' && (
         <div className="tab-panel">
-        <Plate title="OPEN POSITION" code={mode.toUpperCase()}>
+        <Plate title="OPEN POSITION" code={activeMode.toUpperCase()}>
           {positions.length === 0 ? (
             <p className="plate-note">No open position. The agent may be waiting for a valid setup.</p>
           ) : (
@@ -615,7 +619,7 @@ export default function AgentTrading() {
                 </div>
                 <div className="plate-actions">
                   <GhostButton
-                    onClick={() => run(() => api.agentExit(position.id, mode))}
+                    onClick={() => run(() => api.agentExit(position.id, activeMode))}
                     disabled={busy}
                     className="danger"
                   >
@@ -676,8 +680,8 @@ export default function AgentTrading() {
 
       {view === 'ai-activity' && (
         <div className="tab-panel">
-        <Plate title="AGENT ACTIVITY" code={`${(status?.activity ?? []).length} EVENTS`}>
-          {(status?.activity ?? []).length === 0 ? (
+        <Plate title="AGENT ACTIVITY" code={`${modeActivity.length} EVENTS`}>
+          {modeActivity.length === 0 ? (
             <p className="plate-note">No activity recorded yet.</p>
           ) : (
             <div className="data-table scroll-inner">
@@ -686,7 +690,7 @@ export default function AgentTrading() {
                 <span style={{ textAlign: 'left' }}>ACTION</span>
                 <span style={{ textAlign: 'left' }}>DETAIL</span>
               </div>
-              {status.activity.map((row) => (
+              {modeActivity.map((row) => (
                 <div className="data-row" key={row.id} style={{ gridTemplateColumns: '1fr 1.2fr 2fr' }}>
                   <span style={{ textAlign: 'left' }}>{new Date(row.ts).toLocaleTimeString('en-GB', { hour12: false })}</span>
                   <span style={{ textAlign: 'left' }}>{row.action}</span>
@@ -701,8 +705,8 @@ export default function AgentTrading() {
 
       {view === 'trade-history' && (
         <div className="tab-panel">
-        <Plate title="DECISIONS" code={`${(status?.decisions ?? []).length} RECENT`}>
-          {(status?.decisions ?? []).length === 0 ? (
+        <Plate title="DECISIONS" code={`${modeDecisions.length} RECENT`}>
+          {modeDecisions.length === 0 ? (
             <p className="plate-note">No decisions yet.</p>
           ) : (
             <div className="data-table scroll-inner">
@@ -714,7 +718,7 @@ export default function AgentTrading() {
                 <span>ENTRY</span>
                 <span>STATUS</span>
               </div>
-              {status.decisions.map((row) => (
+              {modeDecisions.map((row) => (
                 <div className="data-row" key={row.id} style={{ gridTemplateColumns: '.8fr 1fr 1.4fr .5fr .7fr .7fr' }}>
                   <span style={{ textAlign: 'left' }}>{new Date(row.ts).toLocaleTimeString('en-GB', { hour12: false })}</span>
                   <span style={{ textAlign: 'left' }}>{row.decision}</span>

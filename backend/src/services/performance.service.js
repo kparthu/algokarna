@@ -3,7 +3,8 @@
 
 import { many, query, one } from '../db.js';
 import { audit } from './audit.service.js';
-import { getCapital } from './risk.service.js';
+import { getOpeningCapital } from './risk.service.js';
+import { normalizeMode } from './modeScope.service.js';
 
 const round2 = (value) => (value == null || !Number.isFinite(Number(value)) ? null : Math.round(Number(value) * 100) / 100);
 
@@ -158,18 +159,19 @@ function findWeaknesses(trades, metrics) {
   return findings;
 }
 
-export async function getPerformanceIntelligence({ mode = 'paper', persist = false, actor = 'operator' } = {}) {
-  const capital = await getCapital();
+export async function getPerformanceIntelligence({ mode, persist = false, actor = 'operator' } = {}) {
+  const safeMode = normalizeMode(mode, 'performance mode');
+  const capital = await getOpeningCapital(safeMode);
   const rows = await many(
     `SELECT tj.id, tj.position_id, tj.decision_id, tj.symbol, tj.option_type, tj.quantity, tj.entry_price, tj.exit_price,
             tj.high, tj.gross_pnl, tj.charges, tj.net_pnl, tj.outcome, tj.exit_reason, tj.entry_time, tj.exit_time,
             tj.features, p.instrument_token, p.opened_at, p.closed_at, td.entry_price AS decision_entry_price
        FROM trade_journal tj
-       LEFT JOIN positions p ON p.id = tj.position_id
-       LEFT JOIN trade_decisions td ON td.id = tj.decision_id
+       LEFT JOIN positions p ON p.id = tj.position_id AND p.mode = tj.mode
+       LEFT JOIN trade_decisions td ON td.id = tj.decision_id AND td.mode = tj.mode
       WHERE tj.mode = $1
       ORDER BY tj.entry_time ASC NULLS LAST, tj.id ASC`,
-    [mode],
+    [safeMode],
   );
 
   const positionIds = rows.map((r) => r.position_id).filter(Boolean);
@@ -181,9 +183,9 @@ export async function getPerformanceIntelligence({ mode = 'paper', persist = fal
          JOIN candles c ON c.instrument_token = p.instrument_token
                        AND c.interval = 'FIVE_MINUTE'
                        AND c.ts >= p.opened_at AND c.ts <= COALESCE(p.closed_at, now())
-        WHERE p.id = ANY($1::bigint[])
+        WHERE p.mode = $2 AND p.id = ANY($1::bigint[])
         GROUP BY p.id`,
-      [positionIds],
+      [positionIds, safeMode],
     );
     for (const row of excursions) excursionMap.set(String(row.position_id), { low: Number(row.low), high: Number(row.high) });
   }
@@ -258,7 +260,7 @@ export async function getPerformanceIntelligence({ mode = 'paper', persist = fal
   );
 
   const result = {
-    mode,
+    mode: safeMode,
     evaluated_at: new Date().toISOString(),
     capital,
     metrics,
@@ -272,19 +274,20 @@ export async function getPerformanceIntelligence({ mode = 'paper', persist = fal
   if (persist) {
     const inserted = await query(
       `INSERT INTO performance_snapshots (mode, scope, metrics, weaknesses, actor) VALUES ($1,'all',$2::jsonb,$3::jsonb,$4) RETURNING id, ts`,
-      [mode, JSON.stringify({ metrics, by_exit_reason: byExitReason, by_side: bySide }), JSON.stringify(weaknesses), actor ?? 'operator'],
+      [safeMode, JSON.stringify({ metrics, by_exit_reason: byExitReason, by_side: bySide }), JSON.stringify(weaknesses), actor ?? 'operator'],
     );
     result.snapshot_id = inserted.rows[0].id;
     result.snapshot_at = inserted.rows[0].ts;
-    await audit(actor, 'performance_snapshot', 'performance_snapshots', inserted.rows[0].id, { mode, trades: trades.length });
+    await audit(actor, 'performance_snapshot', 'performance_snapshots', inserted.rows[0].id, { mode: safeMode, trades: trades.length }, safeMode);
   }
   return result;
 }
 
-export async function listPerformanceSnapshots(mode = 'paper', limit = 20) {
+export async function listPerformanceSnapshots(mode, limit = 20) {
+  const safeMode = normalizeMode(mode, 'performance mode');
   const rows = await many(
     `SELECT id, ts, mode, scope, metrics, weaknesses, actor FROM performance_snapshots WHERE mode = $1 ORDER BY id DESC LIMIT $2`,
-    [mode, limit],
+    [safeMode, limit],
   );
   return rows;
 }

@@ -19,6 +19,18 @@ import * as angel from '../broker/angel.client.js';
 import { logEvent, audit } from '../audit.service.js';
 import { enqueueLocalNotification } from '../notification.service.js';
 
+const TRADING_MODES = new Set(['paper', 'live']);
+
+function explicitMode(value, label = 'mode') {
+  const mode = String(value ?? '').trim().toLowerCase();
+  if (!TRADING_MODES.has(mode)) {
+    const error = new Error(`${label} must be paper or live.`);
+    error.status = 422;
+    throw error;
+  }
+  return mode;
+}
+
 export async function getMode() {
   const row = await one(`SELECT value FROM app_settings WHERE key = 'mode'`);
   const value = typeof row?.value === 'string' ? row.value.replace(/"/g, '') : config.tradingMode;
@@ -97,15 +109,55 @@ export async function setMode(mode, phrase, actor = 'operator') {
   await setLiveArmed(true);
   await audit(actor, 'arm_live', 'app_settings', 'mode', { mode: 'live' });
   await logEvent('warn', 'execution', 'LIVE mode armed by operator.');
-  const { clearScannerSnapshot } = await import('../services/agent/agent.service.js');
+  const { clearScannerSnapshot } = await import('../agent/agent.service.js');
   clearScannerSnapshot();
   return { ok: true, mode: 'live', live_armed: true };
 }
 
-export async function getOpenPositions(mode = 'paper') {
+export async function applyStartupMode(actor = 'startup') {
+  if (!config.startInLive) {
+    try {
+      const result = await setMode('paper', null, actor);
+      await logEvent('info', 'execution', 'Startup mode set to PAPER by KARNA_START_IN_LIVE=false.').catch(() => {});
+      return result;
+    } catch (error) {
+      const fallbackMode = await getMode().catch(() => 'unknown');
+      await setLiveArmed(false).catch(() => {});
+      await logEvent('error', 'execution', 'PAPER startup mode failed; live execution is not armed.', {
+        error: error.message,
+        mode: fallbackMode,
+      }).catch(() => {});
+      return { ok: false, mode: fallbackMode, live_armed: false, error: error.message };
+    }
+  }
+  if (!config.liveTradingEnabled) {
+    throw new Error('KARNA_START_IN_LIVE=true requires KARNA_LIVE_TRADING_ENABLED=true.');
+  }
+  try {
+    const result = await setMode('live', config.liveConfirmationPhrase, actor);
+    await logEvent('info', 'execution', 'Startup mode set to LIVE by KARNA_START_IN_LIVE=true.');
+    return result;
+  } catch (error) {
+    let fallbackMode = 'paper';
+    try {
+      await setMode('paper', null, `${actor}_fallback`);
+    } catch {
+      fallbackMode = await getMode().catch(() => 'unknown');
+      await setLiveArmed(false).catch(() => {});
+    }
+    await logEvent('error', 'execution', 'LIVE startup mode failed; live execution is not armed.', {
+      error: error.message,
+      mode: fallbackMode,
+    }).catch(() => {});
+    return { ok: false, mode: fallbackMode, live_armed: false, error: error.message };
+  }
+}
+
+export async function getOpenPositions(mode) {
+  const safeMode = explicitMode(mode, 'position mode');
   const rows = await many(
     `SELECT * FROM positions WHERE mode = $1 AND status = 'OPEN' ORDER BY opened_at DESC`,
-    [mode],
+    [safeMode],
   );
   return rows.map((row) => {
     const entry = Number(row.entry_price);
@@ -128,16 +180,21 @@ export async function getOpenPositions(mode = 'paper') {
   });
 }
 
-export async function getRecentDecisions(limit = 25) {
+export async function getRecentDecisions(limit = 25, mode) {
+  const safeMode = explicitMode(mode, 'decision mode');
   return many(
     `SELECT id, ts, decision, option_type, instrument_token, symbol, expiry, strike, entry_price, stop_loss, target,
             quantity, lots, max_risk, estimated_charges, confidence, status, mode, reasons, invalidations
-       FROM trade_decisions ORDER BY ts DESC LIMIT $1`,
-    [limit],
+       FROM trade_decisions WHERE mode = $2 ORDER BY ts DESC LIMIT $1`,
+    [limit, safeMode],
   );
 }
 
 export async function placePaperEntry({ decision, contract, entryPrice, plan, reason, mode = 'paper', now = new Date() }) {
+  if (mode !== 'paper') throw Object.assign(new Error('Paper entry requires paper mode.'), { status: 422 });
+  if (decision?.mode !== 'paper') {
+    throw Object.assign(new Error('Decision does not belong to the paper environment.'), { status: 409, code: 'MODE_MISMATCH' });
+  }
   const day = todayIst(now);
   // Duplicate-open check runs before the daily-cap gate so a second attempt on an
   // already-open position is always reported as a duplicate.
@@ -202,11 +259,12 @@ export async function placePaperEntry({ decision, contract, entryPrice, plan, re
     return { order, position };
   });
   await recordTradeOpened({ day, mode });
-  await logEvent('info', 'execution', `PAPER BUY ${contract.symbol} x${quantity} at ₹${entryPrice}.`);
-  await audit('agent', 'paper_entry', 'positions', result.position.id, { symbol: contract.symbol, quantity, entryPrice });
+  await logEvent('info', 'execution', `PAPER BUY ${contract.symbol} x${quantity} at ₹${entryPrice}.`, null, 'paper');
+  await audit('agent', 'paper_entry', 'positions', result.position.id, { symbol: contract.symbol, quantity, entryPrice }, 'paper');
   await enqueueLocalNotification({
     level: 'info',
     category: 'entry',
+    mode: 'paper',
     title: `PAPER ENTRY · ${contract.symbol}`,
     body: `BUY ${quantity} at ₹${entryPrice} · stop ₹${plan.stop_loss ?? '—'} · target ₹${plan.target ?? '—'}`,
     entityId: result.position.id,
@@ -221,7 +279,14 @@ export async function closePosition(positionId, { exitPrice = null, decisionPric
     error.status = 404;
     throw error;
   }
-  const targetMode = mode || position.mode;
+  const positionMode = explicitMode(position.mode, 'position mode');
+  const targetMode = mode == null ? positionMode : explicitMode(mode, 'mode');
+  if (targetMode !== positionMode) {
+    const error = new Error(`Position #${positionId} belongs to ${positionMode.toUpperCase()} mode and cannot be closed as ${targetMode.toUpperCase()}.`);
+    error.status = 409;
+    error.code = 'MODE_MISMATCH';
+    throw error;
+  }
   let price = exitPrice;
   if (price == null) {
     const { quote, freshness } = getLatestQuoteWithFreshness(position.instrument_token);
@@ -253,8 +318,8 @@ export async function closePosition(positionId, { exitPrice = null, decisionPric
     const update = await client.query(
       `UPDATE positions SET status = 'CLOSED', exit_price = $1, current_price = $1, gross_pnl = $2,
          charges = $3, net_pnl = $4, exit_reason = $5, closed_at = $6
-       WHERE id = $7 AND status = 'OPEN' RETURNING *`,
-      [price, gross, entryCharges.total + exitCharges.total, net, reason, now.toISOString(), positionId],
+       WHERE id = $7 AND status = 'OPEN' AND mode = $8 RETURNING *`,
+      [price, gross, entryCharges.total + exitCharges.total, net, reason, now.toISOString(), positionId, targetMode],
     );
     if (!update.rowCount) throw Object.assign(new Error('Position was already closed.'), { status: 409 });
     const updated = update.rows[0];
@@ -262,8 +327,8 @@ export async function closePosition(positionId, { exitPrice = null, decisionPric
     if (existingOrderId != null) {
       const updatedOrder = await client.query(
         `UPDATE orders SET filled_price = $1, status = 'COMPLETE', charges = $2, updated_at = now(), filled_at = $3
-          WHERE id = $4 RETURNING id`,
-        [price, exitCharges.total, now.toISOString(), existingOrderId],
+          WHERE id = $4 AND mode = $5 RETURNING id`,
+        [price, exitCharges.total, now.toISOString(), existingOrderId, targetMode],
       );
       if (!updatedOrder.rowCount) orderId = null;
     }
@@ -284,14 +349,14 @@ export async function closePosition(positionId, { exitPrice = null, decisionPric
     await client.query(
       `INSERT INTO trade_executions (order_id, position_id, mode, execution_type, price, quantity, charges, executed_at)
        VALUES ($1,$2,$3,'EXIT',$4,$5,$6,$7)`,
-      [orderId, position.id, targetMode, price, quantity, exitCharges.total, now.toISOString()],
+      [orderId, position.id, positionMode, price, quantity, exitCharges.total, now.toISOString()],
     );
     await client.query(
       `INSERT INTO trade_journal (ts, mode, position_id, decision_id, symbol, option_type, quantity, entry_price, exit_price,
                                   high, gross_pnl, charges, net_pnl, outcome, entry_reason, exit_reason, entry_time, exit_time, features)
        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19)`,
       [
-        now.toISOString(), targetMode, position.id, position.decision_id, position.symbol, position.option_type,
+        now.toISOString(), positionMode, position.id, position.decision_id, position.symbol, position.option_type,
         quantity, entryPrice, price, position.highest_price == null ? null : Number(position.highest_price),
         gross, entryCharges.total + exitCharges.total, net, outcome, position.entry_reason, reason,
         position.opened_at, now.toISOString(),
@@ -302,19 +367,20 @@ export async function closePosition(positionId, { exitPrice = null, decisionPric
         }),
       ],
     );
-    await client.query(`UPDATE trade_decisions SET status = 'closed' WHERE id = $1`, [position.decision_id]);
+    await client.query(`UPDATE trade_decisions SET status = 'closed' WHERE id = $1 AND mode = $2`, [position.decision_id, positionMode]);
     return updated;
   });
 
   await recordTradeClosed({
-    day: todayIst(now), mode: targetMode, netPnl: net, grossPnl: gross,
+    day: todayIst(now), mode: positionMode, netPnl: net, grossPnl: gross,
     charges: entryCharges.total + exitCharges.total, tradeId: position.id, exitReason: reason,
   });
-  await logEvent('info', 'execution', `${targetMode.toUpperCase()} SELL ${position.symbol} x${quantity} at ₹${price} (${reason}); net ${net}.`);
-  await audit('agent', 'exit_position', 'positions', positionId, { price, reason, net });
+  await logEvent('info', 'execution', `${positionMode.toUpperCase()} SELL ${position.symbol} x${quantity} at ₹${price} (${reason}); net ${net}.`, null, positionMode);
+  await audit('agent', 'exit_position', 'positions', positionId, { price, reason, net }, positionMode);
   await enqueueLocalNotification({
     level: net >= 0 ? 'info' : 'warning',
     category: 'exit',
+    mode: positionMode,
     title: `${targetMode === 'live' ? 'LIVE' : 'PAPER'} EXIT · ${position.symbol}`,
     body: `SELL ${quantity} at ₹${price} · ${reason} · net ${net >= 0 ? '+' : ''}₹${net}`,
     entityId: positionId,
@@ -337,6 +403,7 @@ export async function closePosition(positionId, { exitPrice = null, decisionPric
 // Returns the current trailing stop. Never moves the stop backwards, never
 // lowers it below the initial stop and never writes the same stop twice.
 export async function applyTrailingStop({ position, price, limits, atrValue = null }) {
+  const positionMode = explicitMode(position.mode, 'position mode');
   const highest = Math.max(Number(position.highest_price ?? position.entry_price), Number(price));
   const currentStop = position.trailing_stop == null ? null : Number(position.trailing_stop);
   const initialStop = Number(position.initial_stop_loss ?? position.stop_loss);
@@ -358,19 +425,19 @@ export async function applyTrailingStop({ position, price, limits, atrValue = nu
   let stop = currentStop;
   if (result.changed && result.stop != null && (currentStop == null || result.stop > currentStop)) {
     stop = result.stop;
-    await query(`UPDATE positions SET trailing_stop = $1 WHERE id = $2`, [stop, position.id]);
+    await query(`UPDATE positions SET trailing_stop = $1 WHERE id = $2 AND mode = $3`, [stop, position.id, positionMode]);
     const inserted = await query(
       `INSERT INTO stop_modifications (position_id, mode, old_stop, new_stop, highest_price, engine, reason, metrics)
        VALUES ($1,$2,$3,$4,$5,$6,$7,$8::jsonb)
        ON CONFLICT (position_id, new_stop) DO NOTHING RETURNING id`,
       [
-        position.id, position.mode, currentStop, stop, highest, engineMode, result.reason,
+        position.id, positionMode, currentStop, stop, highest, engineMode, result.reason,
         JSON.stringify({ atr: atrValue, trailing_stop_pct: limits.trailing_stop_pct, atr_multiplier: limits.trailing_vol_multiplier }),
       ],
     );
     if (inserted.rowCount) {
-      await audit('agent', 'stop_modification', 'positions', position.id, { old_stop: currentStop, new_stop: stop, engine: engineMode, reason: result.reason });
-      await logEvent('info', 'execution', `Stop moved for ${position.symbol}: ${currentStop ?? 'none'} -> ${stop} (${engineMode}).`);
+      await audit('agent', 'stop_modification', 'positions', position.id, { old_stop: currentStop, new_stop: stop, engine: engineMode, reason: result.reason }, positionMode);
+      await logEvent('info', 'execution', `Stop moved for ${position.symbol}: ${currentStop ?? 'none'} -> ${stop} (${engineMode}).`, null, positionMode);
     }
   }
   return { stop, highest, result };
@@ -425,8 +492,8 @@ export async function monitorPositions(now = new Date()) {
       });
       const highest = Math.max(Number(position.highest_price ?? position.entry_price), Number(decisionPrice));
       await query(
-        `UPDATE positions SET current_price = $1, highest_price = $2 WHERE id = $3`,
-        [decisionPrice, highest, position.id],
+        `UPDATE positions SET current_price = $1, highest_price = $2 WHERE id = $3 AND mode = $4`,
+        [decisionPrice, highest, position.id, mode],
       );
       const decision = evaluateExitIntelligence({
         position,
@@ -444,11 +511,11 @@ export async function monitorPositions(now = new Date()) {
         },
       });
       if (decision.action !== 'EXIT') continue;
-      await logEvent('info', 'execution', `Exit signal for ${position.symbol}: ${decision.reason}.`, { priority: decision.priority, reasons: decision.reasons });
+      await logEvent('info', 'execution', `Exit signal for ${position.symbol}: ${decision.reason}.`, { priority: decision.priority, reasons: decision.reasons }, mode);
       if (mode === 'paper') {
         await closePosition(position.id, { exitPrice: executionPrice, decisionPrice, reason: decision.reason, mode: 'paper' });
       } else if (await getLiveArmed()) {
-        await placeLiveExit(position, decision.reason, { decisionPrice }).catch((error) => logEvent('error', 'execution', 'Live exit failed.', { error: error.message }));
+        await placeLiveExit(position, decision.reason, { decisionPrice }).catch((error) => logEvent('error', 'execution', 'Live exit failed.', { error: error.message }, 'live'));
       }
     }
   }
@@ -462,6 +529,9 @@ export function mapBrokerOrderStatus(status) {
 }
 
 export async function placeLiveEntry({ decision, contract, quantity, entryPrice, plan }) {
+  if (decision?.mode !== 'live') {
+    throw Object.assign(new Error('Decision does not belong to the live environment.'), { status: 409, code: 'MODE_MISMATCH' });
+  }
   if (!config.liveTradingEnabled) throw Object.assign(new Error('Live trading is disabled by configuration.'), { status: 403 });
   if (!(await getLiveArmed())) throw Object.assign(new Error('Live execution is not armed.'), { status: 403 });
   const session = await ensureSession();
@@ -532,7 +602,7 @@ export async function placeLiveEntry({ decision, contract, quantity, entryPrice,
         const isPartial = mapped !== 'COMPLETE' && filledQty > 0 && filledQty < quantity;
         await query(
           `UPDATE orders SET status = $1, filled_price = $2, rejection_reason = $3, updated_at = now(), filled_at = CASE WHEN $1 = 'COMPLETE' THEN now() ELSE filled_at END
-           WHERE broker_order_id = $4`,
+           WHERE broker_order_id = $4 AND mode = 'live'`,
           [isPartial ? 'PARTIAL' : mapped, avgPrice, match.text ?? null, brokerOrderId],
         );
         if (isPartial) {
@@ -554,6 +624,7 @@ export async function placeLiveEntry({ decision, contract, quantity, entryPrice,
           await enqueueLocalNotification({
             level: 'info',
             category: 'entry',
+            mode: 'live',
             title: `LIVE ENTRY · ${contract.symbol}`,
             body: `BUY ${filledQty || quantity} at ₹${avgPrice} · account balance will be updated after broker reconciliation`,
             entityId: pos.rows[0]?.id ?? null,
@@ -570,6 +641,9 @@ export async function placeLiveEntry({ decision, contract, quantity, entryPrice,
 }
 
 export async function placeLiveExit(position, reason, options = {}) {
+  if (position?.mode !== 'live') {
+    throw Object.assign(new Error('Live exit requires a live position.'), { status: 409, code: 'MODE_MISMATCH' });
+  }
   const { decisionPrice = null, broker = null, session: providedSession = null, cred: providedCred = null } = options || {};
   const client = broker ?? angel;
   const session = providedSession ?? await ensureSession();
@@ -613,7 +687,7 @@ export async function placeLiveExit(position, reason, options = {}) {
         brokerOrderId ? 'SUBMITTED' : 'SUBMISSION_UNVERIFIED', JSON.stringify(payload), JSON.stringify(result ?? null)],
     );
     orderRowId = inserted.rows[0]?.id ?? null;
-    await logEvent('warn', 'execution', `Live SELL submitted for ${position.symbol}: ${reason}.`, { brokerOrderId });
+    await logEvent('warn', 'execution', `Live SELL submitted for ${position.symbol}: ${reason}.`, { brokerOrderId }, 'live');
   }
 
   if (!brokerOrderId) return { ok: false, order_id: null, status: 'SUBMISSION_UNVERIFIED', reason };
@@ -630,7 +704,7 @@ export async function placeLiveExit(position, reason, options = {}) {
       await query(
         `UPDATE orders SET status = $1, filled_price = $2, rejection_reason = $3, updated_at = now(),
            filled_at = CASE WHEN $1 = 'COMPLETE' THEN now() ELSE filled_at END
-         WHERE id = $4`,
+         WHERE id = $4 AND mode = 'live'`,
         [status, avgPrice, match.text ?? null, orderRowId],
       );
     }
@@ -639,6 +713,7 @@ export async function placeLiveExit(position, reason, options = {}) {
       await enqueueLocalNotification({
         level: 'warning',
         category: 'exit',
+        mode: 'live',
         title: `LIVE EXIT · ${position.symbol}`,
         body: `SELL ${position.quantity} filled at ₹${avgPrice} · ${reason}`,
         entityId: position.id,
@@ -646,12 +721,12 @@ export async function placeLiveExit(position, reason, options = {}) {
       return { ok: true, order_id: brokerOrderId, status, price: avgPrice, reason };
     }
     if (status === 'REJECTED') {
-      await logEvent('error', 'execution', `Live SELL rejected for ${position.symbol}: ${reason}.`, { brokerOrderId, text: match.text ?? null });
+      await logEvent('error', 'execution', `Live SELL rejected for ${position.symbol}: ${reason}.`, { brokerOrderId, text: match.text ?? null }, 'live');
       return { ok: false, order_id: brokerOrderId, status, reason };
     }
     return { ok: false, order_id: brokerOrderId, status, pending: true, reason };
   } catch (error) {
-    await logEvent('error', 'execution', 'Live exit verification failed.', { error: error.message, brokerOrderId });
+    await logEvent('error', 'execution', 'Live exit verification failed.', { error: error.message, brokerOrderId }, 'live');
     return { ok: false, order_id: brokerOrderId, status: 'VERIFICATION_FAILED', error: error.message, reason };
   }
 }

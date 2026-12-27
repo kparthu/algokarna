@@ -17,6 +17,7 @@ const { login, dailyCode } = await import('../src/services/auth.service.js');
 const {
   evaluateEntryGate, getRiskState, recordTradeClosed, buildPositionPlan, computeRiskLimits, computeDailyPnl,
   setEmergencyLock, getEmergencyLock, updateRiskLimits, logRiskCalculation,
+  riskLimitsPayload, riskExposure,
 } = await import('../src/services/risk.service.js');
 const { placePaperEntry, closePosition, getOpenPositions, setMode, applyTrailingStop } = await import('../src/services/execution/execution.service.js');
 const { runBacktest, runTrailingComparison } = await import('../src/services/backtest.service.js');
@@ -590,4 +591,96 @@ test('Historical candles replace an incomplete live candle after a restart', asy
   assert.equal(row.is_complete, true);
   assert.equal(Number(row.close), 11.5);
   assert.equal(row.source, 'angel_one');
+});
+
+test('PAPER and LIVE capital stay isolated across mode switches and live RMS failure', async () => {
+  await resetDb();
+  await query(`UPDATE app_settings SET value = to_jsonb(10440.20::numeric) WHERE key = 'trading_capital'`);
+
+  // PAPER uses the paper ledger capital.
+  const paperLimits = await computeRiskLimits('paper');
+  assert.equal(paperLimits.capital, 10440.2);
+  assert.equal(paperLimits.max_daily_loss, 1044.02);
+  const paperPayload = await riskLimitsPayload('paper');
+  assert.equal(paperPayload.max_daily_loss, 1044.02);
+
+  // LIVE with RMS available uses the live balance.
+  const rmsSnapshot = { configured: 15000, available: 15000, equity: 15000 };
+  const liveState = await getRiskState('2026-12-17', 'live', { accountSnapshot: rmsSnapshot });
+  assert.equal(liveState.limits.capital, 15000);
+  assert.equal(liveState.limits.max_daily_loss, 1500);
+  assert.equal(liveState.capital_source, 'angel_one_rms');
+
+  // PAPER values are unchanged while LIVE is active.
+  const paperState = await getRiskState('2026-12-17', 'paper');
+  assert.equal(paperState.limits.capital, 10440.2);
+  assert.equal(paperState.limits.max_daily_loss, 1044.02);
+
+  // LIVE RMS failure never substitutes PAPER capital.
+  const unavailable = await getRiskState('2026-12-17', 'live', { accountSnapshot: {} });
+  assert.equal(unavailable.limits.capital, 0);
+  assert.equal(unavailable.limits.max_daily_loss, 0);
+  assert.equal(unavailable.capital_available, false);
+  assert.equal(unavailable.capital_source, 'unavailable');
+  const blockedGate = await evaluateEntryGate({ mode: 'live', now: new Date('2026-12-17T05:00:00.000Z') });
+  assert.equal(blockedGate.allowed, false);
+  assert.ok(blockedGate.checks.some((check) => check.key === 'live_capital' && check.status === 'FAIL'));
+
+  // The stored live RMS value is the only allowed non-RMS live source.
+  await query(`INSERT INTO app_settings (key, value) VALUES ('trading_capital_live', to_jsonb(15000::numeric))
+    ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`);
+  const stored = await getRiskState('2026-12-17', 'live', { accountSnapshot: {} });
+  assert.equal(stored.limits.capital, 15000);
+  assert.equal(stored.limits.max_daily_loss, 1500);
+  assert.equal(stored.capital_source, 'stored_live_rms');
+  const livePayload = await riskLimitsPayload('live');
+  assert.equal(livePayload.max_daily_loss, 1500);
+
+  // A live loss below the live limit does not halt live or change paper state.
+  await recordTradeClosed({ day: '2026-12-17', mode: 'live', netPnl: -1200 });
+  const afterLive = await getRiskState('2026-12-17', 'live', { accountSnapshot: rmsSnapshot });
+  assert.equal(afterLive.halted, false);
+  assert.equal(afterLive.limits.max_daily_loss, 1500);
+  const afterPaper = await getRiskState('2026-12-17', 'paper');
+  assert.equal(Number(afterPaper.realised_pnl), 0);
+  assert.equal(afterPaper.halted, false);
+  const paperDaily = await computeDailyPnl({ day: '2026-12-17', mode: 'paper' });
+  assert.equal(paperDaily.max_daily_loss, 1044.02);
+  const liveDaily = await computeDailyPnl({ day: '2026-12-17', mode: 'live' });
+  assert.equal(liveDaily.max_daily_loss, 1500);
+
+  // A PAPER decision is not returned as the LIVE latest decision.
+  await query(`INSERT INTO trade_decisions (ts, decision, mode, reasons)
+    VALUES ($1,'BUY_CE','paper','[]'::jsonb)`, ['2026-12-17T05:00:00.000Z']);
+  const paperExposure = await riskExposure('paper');
+  const liveExposure = await riskExposure('live');
+  assert.equal(paperExposure.mode, 'paper');
+  assert.equal(paperExposure.limits.max_daily_loss, 1044.02);
+  assert.equal(liveExposure.mode, 'live');
+  assert.equal(liveExposure.limits.max_daily_loss, 1500);
+  assert.equal(liveExposure.latest_decision, null);
+
+  // Switching back to PAPER restores the PAPER loss limit.
+  const paperAgain = await riskLimitsPayload('paper');
+  assert.equal(paperAgain.capital, 10440.2);
+  assert.equal(paperAgain.max_daily_loss, 1044.02);
+
+  // A shared risk percentage change still applies to each mode's own capital.
+  await updateRiskLimits({ max_daily_loss_pct: 5 }, 'test', 'paper');
+  const paperFive = await riskLimitsPayload('paper');
+  const liveFive = await riskLimitsPayload('live');
+  assert.equal(paperFive.max_daily_loss, 522.01);
+  assert.equal(liveFive.max_daily_loss, 750);
+  await updateRiskLimits({ max_daily_loss_pct: 10 }, 'test', 'paper');
+
+  // Live capital cannot be set manually and remains the RMS value.
+  await assert.rejects(() => updateRiskLimits({ capital: 20000 }, 'test', 'live'), /RMS/);
+  assert.equal((await riskLimitsPayload('live')).capital, 15000);
+  assert.equal((await riskLimitsPayload('paper')).capital, 10440.2);
+
+  // Performance intelligence uses the active mode capital.
+  const paperPerf = await getPerformanceIntelligence({ mode: 'paper' });
+  const livePerf = await getPerformanceIntelligence({ mode: 'live' });
+  assert.equal(paperPerf.capital, 10440.2);
+  assert.equal(livePerf.capital, 15000);
 });

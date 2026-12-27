@@ -32,6 +32,8 @@ KARNA_ANGEL_INSTRUMENT_URL=https://margincalculator.angelbroking.com/OpenAPI_Fil
 # Execution safety. PAPER is the default. Live needs BOTH the flag below and an explicit confirmation.
 KARNA_TRADING_MODE=paper
 KARNA_LIVE_TRADING_ENABLED=false
+# Set true to arm LIVE mode when the backend starts. Requires KARNA_LIVE_TRADING_ENABLED=true.
+KARNA_START_IN_LIVE=false
 KARNA_DEFAULT_STARTING_CAPITAL=6500
 
 # Market session rules (IST).
@@ -56,4 +58,4 @@ KARNA_AGENT_CYCLE_SECONDS=30
 
 # Optional local server overrides (also read from scripts/runtime.json).
 # KARNA_API_HOST=127.0.0.1
-# KARNA_API_PORT=8000
+# KARNA_API_PORT=8787

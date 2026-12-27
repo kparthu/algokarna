@@ -24,15 +24,28 @@ export const HARD_RISK_CEILINGS = Object.freeze({
 export const RISK_ENGINE_VERSION = 'risk-v2';
 
 const round2 = (value) => Math.round(Number(value) * 100) / 100;
+const MODES = new Set(['paper', 'live']);
+
+function validateMode(value, label = 'mode') {
+  const mode = String(value ?? '').trim().toLowerCase();
+  if (!MODES.has(mode)) {
+    const error = new Error(`${label} must be paper or live.`);
+    error.status = 422;
+    throw error;
+  }
+  return mode;
+}
 
 export async function getCapital(mode = 'paper') {
-  const key = mode === 'live' ? 'trading_capital_live' : 'trading_capital';
+  const safeMode = validateMode(mode);
+  const key = safeMode === 'live' ? 'trading_capital_live' : 'trading_capital';
   const row = await one(`SELECT value FROM app_settings WHERE key = $1`, [key]);
   const value = row?.value;
   const parsed = Number(value);
   if (Number.isFinite(parsed) && parsed > 0) return parsed;
-  // Fall back to the paper capital or the configured default.
-  if (mode === 'live') return getCapital('paper');
+  // Live capital never falls back to paper capital. A missing live balance
+  // returns 0 and is reported as unavailable by the risk state.
+  if (safeMode === 'live') return 0;
   return config.defaultStartingCapital;
 }
 
@@ -48,7 +61,7 @@ export async function setCapital(capital, actor = 'operator') {
      ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()`,
     [value],
   );
-  await audit(actor, 'set_trading_capital', 'app_settings', 'trading_capital', { capital: value });
+  await audit(actor, 'set_trading_capital', 'app_settings', 'trading_capital', { capital: value }, 'paper');
   const { clearScannerSnapshot } = await import('./agent/agent.service.js');
   clearScannerSnapshot();
   return value;
@@ -66,7 +79,7 @@ export async function setLiveCapital(capital, actor = 'operator') {
      ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()`,
     [value],
   );
-  await audit(actor, 'set_live_trading_capital', 'app_settings', 'trading_capital_live', { capital: value });
+  await audit(actor, 'set_live_trading_capital', 'app_settings', 'trading_capital_live', { capital: value }, 'live');
   const { clearScannerSnapshot } = await import('./agent/agent.service.js');
   clearScannerSnapshot();
   return value;
@@ -108,13 +121,31 @@ export async function getRiskLimitProfile() {
   return row;
 }
 
+// Resolve opening capital from the mode's own source only. Paper can use the
+// configured starting capital as its default. Live never substitutes paper
+// capital: RMS first, then the last live RMS value, else 0 (unavailable).
+export function resolveOpeningCapital(mode = 'paper', snapshot = null, storedCapital = null, paperDefault = config.defaultStartingCapital) {
+  const configured = Number(snapshot?.configured);
+  if (snapshot?.configured != null && Number.isFinite(configured) && configured > 0) {
+    return { capital: round2(configured), source: mode === 'live' ? 'angel_one_rms' : 'paper_ledger' };
+  }
+  const stored = Number(storedCapital);
+  if (Number.isFinite(stored) && stored > 0) {
+    return { capital: round2(stored), source: mode === 'live' ? 'stored_live_rms' : 'stored_paper' };
+  }
+  if (mode === 'live') return { capital: 0, source: 'unavailable' };
+  const fallback = Number(paperDefault);
+  return { capital: Number.isFinite(fallback) && fallback > 0 ? round2(fallback) : 0, source: 'default_paper' };
+}
+
 // Opening capital shown as configured capital: paper uses the ledger opening
 // balance including today's cash entries; live uses Angel One RMS.
-export async function getOpeningCapital(mode = 'paper', options = {}) {
+export async function getOpeningCapitalContext(mode = 'paper', options = {}) {
+  const safeMode = validateMode(mode);
   let snapshot = options.accountSnapshot ?? null;
   if (!snapshot) {
     try {
-      if (mode === 'live') {
+      if (safeMode === 'live') {
         const { getLiveAccountSnapshot } = await import('./broker/broker.service.js');
         snapshot = await getLiveAccountSnapshot();
       } else {
@@ -125,32 +156,38 @@ export async function getOpeningCapital(mode = 'paper', options = {}) {
       snapshot = null;
     }
   }
-  if (snapshot?.configured != null && Number(snapshot.configured) > 0) {
-    return Number(snapshot.configured);
-  }
-  return getCapital(mode);
+  const storedCapital = await getCapital(safeMode);
+  return resolveOpeningCapital(safeMode, snapshot, storedCapital);
 }
 
-export async function computeRiskLimits(mode = 'paper', options = {}) {
-  const capitalPromise = options.openingCapital != null
-    ? Promise.resolve(Number(options.openingCapital))
-    : getOpeningCapital(mode, options);
-  const [capital, profile, appTrades] = await Promise.all([
-    capitalPromise,
-    getRiskLimitProfile(),
-    getMaxTradesPerDay(),
-  ]);
-  const pct = (value) => (capital * Number(value)) / 100;
+export async function getOpeningCapital(mode = 'paper', options = {}) {
+  return (await getOpeningCapitalContext(mode, options)).capital;
+}
+
+// Pure capital-based limit calculation. The trading mode supplies the capital;
+// this function never reads a database or another mode's value.
+export function computeRiskLimitsForCapital(capital, profile = {}, appTrades = null, options = {}) {
+  const numericCapital = Number(capital);
+  const safeCapital = Number.isFinite(numericCapital) && numericCapital > 0 ? round2(numericCapital) : 0;
+  const pct = (value) => (safeCapital * Number(value)) / 100;
   const hardTrades = Math.max(1, Math.min(
     HARD_RISK_CEILINGS.max_trades_per_day,
     Math.floor(Number(profile.max_trades_per_day) || 1),
   ));
+  const configuredAppTrades = Math.floor(Number(appTrades));
+  const effectiveAppTrades = Number.isFinite(configuredAppTrades) && configuredAppTrades >= 1
+    ? configuredAppTrades
+    : hardTrades;
   const riskPerTradePct = Math.min(HARD_RISK_CEILINGS.risk_per_trade_pct, Math.max(0.1, Number(profile.risk_per_trade_pct ?? 6)));
+  const dailyLossPct = Math.min(HARD_RISK_CEILINGS.max_daily_loss_pct, Math.max(0, Number(profile.max_daily_loss_pct ?? 10)));
+  const perTradePct = Math.min(HARD_RISK_CEILINGS.max_capital_per_trade_pct, Math.max(0, Number(profile.max_capital_per_trade_pct ?? 100)));
   return {
-    capital,
-    max_capital_per_trade: round2(pct(profile.max_capital_per_trade_pct)),
-    max_daily_loss: round2(pct(Math.min(HARD_RISK_CEILINGS.max_daily_loss_pct, Number(profile.max_daily_loss_pct)))),
-    max_trades_per_day: Math.min(hardTrades, appTrades),
+    capital: safeCapital,
+    capital_source: options.capitalSource ?? null,
+    capital_available: safeCapital > 0,
+    max_capital_per_trade: round2(pct(perTradePct)),
+    max_daily_loss: round2(pct(dailyLossPct)),
+    max_trades_per_day: Math.min(hardTrades, effectiveAppTrades),
     max_consecutive_losses: Number(profile.max_consecutive_losses),
     stop_loss_pct: Number(profile.stop_loss_pct),
     target_pct: Number(profile.target_pct),
@@ -175,6 +212,22 @@ export async function computeRiskLimits(mode = 'paper', options = {}) {
   };
 }
 
+export async function computeRiskLimits(mode = 'paper', options = {}) {
+  const safeMode = validateMode(mode);
+  let capital = options.openingCapital;
+  let capitalSource = options.capitalSource ?? null;
+  if (capital == null) {
+    const context = await getOpeningCapitalContext(safeMode, options);
+    capital = context.capital;
+    capitalSource = context.source;
+  }
+  const [profile, appTrades] = await Promise.all([
+    getRiskLimitProfile(),
+    getMaxTradesPerDay(),
+  ]);
+  return computeRiskLimitsForCapital(capital, profile, appTrades, { capitalSource });
+}
+
 async function recordConfigVersion(kind, snapshot, actor, reason) {
   try {
     const countRow = await one(`SELECT count(*)::int AS count FROM config_versions WHERE kind = $1`, [kind]);
@@ -188,7 +241,8 @@ async function recordConfigVersion(kind, snapshot, actor, reason) {
   }
 }
 
-export async function updateRiskLimits(body, actor = 'operator') {
+export async function updateRiskLimits(body, actor = 'operator', mode = 'paper') {
+  const targetMode = validateMode(mode);
   const profile = await getRiskLimitProfile();
   const columns = {
     max_capital_per_trade_pct: ['max_capital_per_trade_pct', 1, 100],
@@ -257,30 +311,39 @@ export async function updateRiskLimits(body, actor = 'operator') {
     await query(`UPDATE risk_limits SET ${updates.join(', ')}, updated_at = now() WHERE id = $${params.length}`, params);
   }
   if (body.max_trades_per_day !== undefined) await setMaxTradesPerDay(body.max_trades_per_day, actor);
-  if (body.capital !== undefined) await setCapital(body.capital, actor);
-  await audit(actor, 'update_risk_limits', 'risk_limits', profile.id, body);
-  const limits = await computeRiskLimits();
-  await recordConfigVersion('risk_limits', limits, actor, 'risk limits update');
+  if (body.capital !== undefined) {
+    if (targetMode === 'live') {
+      const error = new Error('Live capital comes from Angel One RMS and cannot be changed manually.');
+      error.status = 422;
+      throw error;
+    }
+    await setCapital(body.capital, actor);
+  }
+  await audit(actor, 'update_risk_limits', 'risk_limits', profile.id, { ...body, mode: targetMode }, targetMode);
+  const limits = await computeRiskLimits(targetMode);
+  await recordConfigVersion('risk_limits', limits, actor, `risk limits update (${targetMode})`);
   return limits;
 }
 
 export async function ensureRiskState(day = todayIst(), mode = 'paper') {
+  const safeMode = validateMode(mode);
   const inserted = await query(
     `INSERT INTO risk_state (day, mode) VALUES ($1,$2)
      ON CONFLICT (day, mode) DO NOTHING
      RETURNING *`,
-    [day, mode],
+    [day, safeMode],
   );
   if (inserted.rows[0]) return inserted.rows[0];
-  return one(`SELECT * FROM risk_state WHERE day = $1 AND mode = $2`, [day, mode]);
+  return one(`SELECT * FROM risk_state WHERE day = $1 AND mode = $2`, [day, safeMode]);
 }
 
 export async function getRiskState(day = todayIst(), mode = 'paper', options = {}) {
-  const state = await ensureRiskState(day, mode);
+  const safeMode = validateMode(mode);
+  const state = await ensureRiskState(day, safeMode);
   let snapshot = options.accountSnapshot ?? null;
   if (!snapshot) {
     try {
-      if (mode === 'live') {
+      if (safeMode === 'live') {
         const { getLiveAccountSnapshot } = await import('./broker/broker.service.js');
         snapshot = await getLiveAccountSnapshot();
       } else {
@@ -291,18 +354,19 @@ export async function getRiskState(day = todayIst(), mode = 'paper', options = {
       snapshot = null;
     }
   }
-  const opening = snapshot?.configured != null && Number(snapshot.configured) > 0
-    ? Number(snapshot.configured)
-    : await getCapital(mode);
-  const limits = await computeRiskLimits(mode, { openingCapital: opening });
+  const openingContext = options.openingCapital != null
+    ? { capital: Number(options.openingCapital), source: options.capitalSource ?? `${safeMode}_configured` }
+    : resolveOpeningCapital(safeMode, snapshot, await getCapital(safeMode));
+  const opening = openingContext.capital;
+  const limits = await computeRiskLimits(safeMode, { openingCapital: opening, capitalSource: openingContext.source });
   const positions = await many(
     `SELECT entry_price, quantity FROM positions WHERE mode = $1 AND status = 'OPEN'`,
-    [mode],
+    [safeMode],
   );
   const deployed = positions.reduce((sum, p) => sum + Number(p.entry_price) * Number(p.quantity), 0);
   let equity = Number(opening) + Number(state.realised_pnl);
   let available = Math.max(0, round2(equity - deployed));
-  if (mode === 'live') {
+  if (safeMode === 'live') {
     if (snapshot?.equity != null) equity = snapshot.equity;
     // RMS available cash already reflects open positions; do not subtract deployed again.
     if (snapshot?.available != null) available = Math.max(0, round2(snapshot.available));
@@ -317,19 +381,22 @@ export async function getRiskState(day = todayIst(), mode = 'paper', options = {
     reentry_blocked: Boolean(state.reentry_blocked),
     equity,
     available_capital: available,
+    capital_source: openingContext.source,
+    capital_available: Number(opening) > 0,
     limits,
   };
 }
 
 export async function setHalt(active, reason, mode = 'paper', actor = 'operator', lockSource = null) {
-  const state = await ensureRiskState(todayIst(), mode);
+  const safeMode = validateMode(mode);
+  const state = await ensureRiskState(todayIst(), safeMode);
   await query(
     `UPDATE risk_state SET halted = $1, halt_reason = $2, lock_source = $3, updated_at = now() WHERE id = $4`,
     [Boolean(active), active ? (reason || 'Operator halt') : null, active ? (lockSource || 'operator') : null, state.id],
   );
-  await audit(actor, active ? 'risk_halt' : 'risk_resume', 'risk_state', state.id, { reason });
-  await logEvent(active ? 'warn' : 'info', 'risk', active ? `Trading halted: ${reason || 'operator'}` : 'Trading halt cleared.');
-  return getRiskState(todayIst(), mode);
+  await audit(actor, active ? 'risk_halt' : 'risk_resume', 'risk_state', state.id, { reason }, safeMode);
+  await logEvent(active ? 'warn' : 'info', 'risk', active ? `${safeMode.toUpperCase()} trading halted: ${reason || 'operator'}` : `${safeMode.toUpperCase()} trading halt cleared.`, null, safeMode);
+  return getRiskState(todayIst(), safeMode);
 }
 
 // Persistent emergency risk lock. Stored in app_settings so it survives restarts
@@ -350,8 +417,12 @@ export async function setEmergencyLock(active, reason, actor = 'operator') {
     [JSON.stringify(payload)],
   );
   await audit(actor, active ? 'emergency_risk_lock' : 'emergency_risk_unlock', 'app_settings', 'emergency_lock', payload);
-  await logEvent(active ? 'error' : 'info', 'risk', active ? `Emergency risk lock ENGAGED: ${payload.reason}` : 'Emergency risk lock cleared.');
-  if (active) await setHalt(true, payload.reason, 'paper', actor, 'emergency');
+  for (const mode of ['paper', 'live']) {
+    await logEvent(active ? 'error' : 'info', 'risk', active ? `Emergency risk lock ENGAGED: ${payload.reason}` : 'Emergency risk lock cleared.', null, mode);
+  }
+  if (active) {
+    await Promise.all(['paper', 'live'].map((mode) => setHalt(true, payload.reason, mode, actor, 'emergency')));
+  }
   return payload;
 }
 
@@ -389,9 +460,10 @@ export function calculateTradeRisk({
 
 // Daily loss enforcement uses realised P&L + unrealised P&L + charges.
 export async function computeDailyPnl({ day = todayIst(), mode = 'paper', state = null, limits = null } = {}) {
-  const riskState = state ?? await ensureRiskState(day, mode);
-  const effectiveLimits = limits ?? await computeRiskLimits();
-  const open = await many(`SELECT * FROM positions WHERE mode = $1 AND status = 'OPEN'`, [mode]);
+  const safeMode = validateMode(mode);
+  const riskState = state ?? await ensureRiskState(day, safeMode);
+  const effectiveLimits = limits ?? await computeRiskLimits(safeMode);
+  const open = await many(`SELECT * FROM positions WHERE mode = $1 AND status = 'OPEN'`, [safeMode]);
   let unrealisedGross = 0;
   let openCharges = 0;
   const details = [];
@@ -414,7 +486,7 @@ export async function computeDailyPnl({ day = todayIst(), mode = 'paper', state 
   const lossUtilizationPct = maxDailyLoss > 0 ? Math.max(0, Math.min(100, round2((-dayPnl / maxDailyLoss) * 100))) : 0;
   return {
     day,
-    mode,
+    mode: safeMode,
     realised_pnl: round2(realised),
     unrealised_gross: round2(unrealisedGross),
     open_charges: round2(openCharges),
@@ -429,18 +501,20 @@ export async function computeDailyPnl({ day = todayIst(), mode = 'paper', state 
 }
 
 // Persist every risk calculation for audit.
-export async function logRiskCalculation({ mode = 'paper', decisionId = null, allowed, reasons = [], inputs = null, result = null, version = RISK_ENGINE_VERSION }) {
+export async function logRiskCalculation({ mode, decisionId = null, allowed, reasons = [], inputs = null, result = null, version = RISK_ENGINE_VERSION }) {
+  const safeMode = validateMode(mode, 'risk calculation mode');
   await query(
     `INSERT INTO risk_calculations (mode, decision_id, allowed, version, reasons, inputs, result)
      VALUES ($1,$2,$3,$4,$5::jsonb,$6::jsonb,$7::jsonb)`,
-    [mode, decisionId, Boolean(allowed), version, JSON.stringify(reasons ?? []), JSON.stringify(inputs ?? {}), JSON.stringify(result ?? {})],
+    [safeMode, decisionId, Boolean(allowed), version, JSON.stringify(reasons ?? []), JSON.stringify(inputs ?? {}), JSON.stringify(result ?? {})],
   );
 }
 
 // Full entry gate. Returns precise reasons for any block.
-export async function evaluateEntryGate({ mode = 'paper', now = new Date(), openPositions = 0 } = {}) {
+export async function evaluateEntryGate({ mode = 'paper', now = new Date(), openPositions = 0, riskState = null, dailyPnl = null } = {}) {
+  const safeMode = validateMode(mode);
   const day = todayIst(now);
-  const state = await getRiskState(day, mode);
+  const state = riskState ?? await getRiskState(day, safeMode);
   const limits = state.limits;
   const reasons = [];
   const checks = [];
@@ -457,6 +531,14 @@ export async function evaluateEntryGate({ mode = 'paper', now = new Date(), open
 
   addCheck('risk_halt', 'Daily risk halt', !state.halted, state.halted ? `Trading is halted: ${state.halt_reason || 'risk halt'}.` : 'Trading is not halted.');
 
+  if (safeMode === 'live') {
+    const capitalOk = Number(limits.capital) > 0 && limits.capital_available !== false;
+    addCheck('live_capital', 'Live capital available', capitalOk,
+      capitalOk
+        ? `Live capital ₹${limits.capital} (${limits.capital_source || 'angel_one_rms'}).`
+        : 'Live capital is unavailable from Angel One RMS. Live entries are blocked until a live balance is available.');
+  }
+
   const tradesOpened = Number(state.trades_opened);
   addCheck('daily_trade_cap', 'Daily trade cap', tradesOpened < limits.max_trades_per_day,
     tradesOpened >= limits.max_trades_per_day
@@ -468,7 +550,7 @@ export async function evaluateEntryGate({ mode = 'paper', now = new Date(), open
       ? `Consecutive-loss limit reached (${state.consecutive_losses}/${limits.max_consecutive_losses}).`
       : `${state.consecutive_losses}/${limits.max_consecutive_losses} consecutive losses.`);
 
-  const daily = await computeDailyPnl({ day, mode, state, limits });
+  const daily = dailyPnl ?? await computeDailyPnl({ day, mode: safeMode, state, limits });
   addCheck('daily_loss_limit', 'Daily loss limit', !daily.loss_breached,
     daily.loss_breached
       ? `Daily loss limit reached (₹${Math.abs(daily.day_pnl).toFixed(2)} of ₹${daily.max_daily_loss}).`
@@ -489,7 +571,7 @@ export async function evaluateEntryGate({ mode = 'paper', now = new Date(), open
       `SELECT exit_reason, closed_at FROM positions
         WHERE mode = $1 AND status = 'CLOSED' AND closed_at IS NOT NULL
         ORDER BY closed_at DESC LIMIT 1`,
-      [mode],
+      [safeMode],
     );
     if (lastClosed?.closed_at) {
       const stopLike = ['STOP_LOSS', 'TRAILING_STOP', 'BREAKEVEN_STOP'].includes(String(lastClosed.exit_reason || '').toUpperCase());
@@ -552,6 +634,7 @@ export function remainingDailyLossBudget(daily, limits = null) {
 }
 
 export function buildPositionPlan({ limits, entryPremium, lotSize, mode = 'paper', atr = null, remainingDailyLoss = null }) {
+  validateMode(mode);
   const premium = Number(entryPremium);
   const lot = Number(lotSize) || 1;
   if (!Number.isFinite(premium) || premium <= 0) throw new Error('Entry premium is invalid.');
@@ -665,18 +748,20 @@ export function buildPositionPlan({ limits, entryPremium, lotSize, mode = 'paper
 }
 
 export async function recordTradeOpened({ day = todayIst(), mode = 'paper' } = {}) {
-  await ensureRiskState(day, mode);
+  const safeMode = validateMode(mode);
+  await ensureRiskState(day, safeMode);
   await query(
     `UPDATE risk_state SET trades_opened = trades_opened + 1, updated_at = now()
       WHERE day = $1 AND mode = $2`,
-    [day, mode],
+    [day, safeMode],
   );
 }
 
 export async function recordTradeClosed({ day, mode = 'paper', netPnl, grossPnl = null, charges = null, tradeId = null, exitReason = null }) {
+  const safeMode = validateMode(mode);
   const targetDay = day || todayIst();
-  const state = await ensureRiskState(targetDay, mode);
-  const limits = await computeRiskLimits();
+  const state = await ensureRiskState(targetDay, safeMode);
+  const limits = await computeRiskLimits(safeMode);
   const isLoss = Number(netPnl) < 0;
   const storedGross = grossPnl == null ? Number(netPnl) : Number(grossPnl);
   const storedCharges = charges == null ? 0 : Number(charges);
@@ -696,7 +781,7 @@ export async function recordTradeClosed({ day, mode = 'paper', netPnl, grossPnl 
             last_exit_reason = COALESCE($9, last_exit_reason),
             updated_at = now()
       WHERE day = $5 AND mode = $6`,
-    [newRealised, consecutive, halted, haltReason, targetDay, mode, storedCharges, reentryBlocked, exitReason ?? null],
+    [newRealised, consecutive, halted, haltReason, targetDay, safeMode, storedCharges, reentryBlocked, exitReason ?? null],
   );
   await query(
     `INSERT INTO daily_performance (day, mode, gross_pnl, charges, net_pnl, trades, wins, losses)
@@ -709,22 +794,23 @@ export async function recordTradeClosed({ day, mode = 'paper', netPnl, grossPnl 
        wins = daily_performance.wins + EXCLUDED.wins,
        losses = daily_performance.losses + EXCLUDED.losses,
        updated_at = now()`,
-    [targetDay, mode, storedGross, storedCharges, Number(netPnl), isLoss ? 0 : 1, isLoss ? 1 : 0],
+    [targetDay, safeMode, storedGross, storedCharges, Number(netPnl), isLoss ? 0 : 1, isLoss ? 1 : 0],
   );
-  if (halted) await logEvent('warn', 'risk', `Risk halt activated: ${haltReason}`);
-  if (reentryBlocked) await logEvent('info', 'risk', `Automatic re-entry blocked after ${exitReason} exit.`);
+  if (halted) await logEvent('warn', 'risk', `${safeMode.toUpperCase()} risk halt activated: ${haltReason}`, null, safeMode);
+  if (reentryBlocked) await logEvent('info', 'risk', `${safeMode.toUpperCase()} automatic re-entry blocked after ${exitReason} exit.`, null, safeMode);
 }
 
 export async function riskExposure(mode = 'paper') {
+  const safeMode = validateMode(mode);
   const day = todayIst();
-  const state = await getRiskState(day, mode);
+  const state = await getRiskState(day, safeMode);
   const limits = state.limits;
-  const positions = await many(`SELECT * FROM positions WHERE mode = $1 AND status = 'OPEN'`, [mode]);
-  const daily = await computeDailyPnl({ day, mode, state, limits });
-  const gate = await evaluateEntryGate({ mode, openPositions: positions.length });
+  const positions = await many(`SELECT * FROM positions WHERE mode = $1 AND status = 'OPEN'`, [safeMode]);
+  const daily = await computeDailyPnl({ day, mode: safeMode, state, limits });
+  const gate = await evaluateEntryGate({ mode: safeMode, openPositions: positions.length, riskState: state, dailyPnl: daily });
   const deployed = positions.reduce((sum, p) => sum + Number(p.entry_price) * Number(p.quantity), 0);
   const unrealised = positions.reduce((sum, p) => sum + (Number(p.current_price ?? p.entry_price) - Number(p.entry_price)) * Number(p.quantity), 0);
-  const equity = mode === 'live' ? round2(Number(state.equity)) : round2(Number(state.equity) + unrealised);
+  const equity = safeMode === 'live' ? round2(Number(state.equity)) : round2(Number(state.equity) + unrealised);
   const openRisk = positions.reduce((sum, p) => {
     const entry = Number(p.entry_price);
     const stop = Number(p.trailing_stop ?? p.stop_loss ?? entry);
@@ -777,7 +863,8 @@ export async function riskExposure(mode = 'paper') {
   const checklist = gate.checks;
   const latestDecision = await one(
     `SELECT id, ts, decision, status, reasons, quality_score, market_condition
-       FROM trade_decisions ORDER BY ts DESC LIMIT 1`,
+       FROM trade_decisions WHERE mode = $1 ORDER BY ts DESC LIMIT 1`,
+    [safeMode],
   );
   // Live analysis context from the latest scanner snapshot. It supplies the
   // quality score and market condition when the latest decision row predates
@@ -786,8 +873,8 @@ export async function riskExposure(mode = 'paper') {
   let liveCondition = null;
   let liveCapturedAt = null;
   try {
-    const { lastScannerSnapshot } = await import('./agent/agent.service.js');
-    const snapshot = lastScannerSnapshot();
+    const { lastScannerSnapshot, lastScannerSnapshotMode } = await import('./agent/agent.service.js');
+    const snapshot = lastScannerSnapshotMode() === safeMode ? lastScannerSnapshot() : null;
     liveQuality = snapshot?.trade_quality ?? null;
     liveCondition = snapshot?.market_engines?.market_condition ?? null;
     liveCapturedAt = snapshot?.captured_at ?? null;
@@ -813,7 +900,7 @@ export async function riskExposure(mode = 'paper') {
   const accountEquityView = equity;
   const accountAvailable = Math.max(0, round2(Number(state.available_capital ?? (equity - deployed))));
   return {
-    mode,
+    mode: safeMode,
     day,
     latest_decision: latest,
     live_context: {
@@ -828,6 +915,8 @@ export async function riskExposure(mode = 'paper') {
     open_positions: positions.length,
     positions: positionViews,
     capital_deployed: round2(deployed),
+    capital_source: state.capital_source,
+    capital_available: state.capital_available,
     available_capital: accountAvailable,
     account: {
       capital: accountCapital,
@@ -843,8 +932,8 @@ export async function riskExposure(mode = 'paper') {
   };
 }
 
-export async function riskLimitsPayload() {
-  const limits = await computeRiskLimits();
+export async function riskLimitsPayload(mode = 'paper') {
+  const limits = await computeRiskLimits(validateMode(mode));
   const profile = await getRiskLimitProfile();
   return {
     ...limits,

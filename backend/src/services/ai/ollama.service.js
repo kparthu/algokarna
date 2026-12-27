@@ -91,15 +91,24 @@ export async function generate({ prompt, system, model = null }) {
   }
 }
 
+async function activeMode() {
+  const { getMode } = await import('../execution/execution.service.js');
+  return getMode();
+}
+
 export async function explainDecision(kind = 'decision') {
+  const mode = await activeMode();
   const [signalRows, decisionRows, positionRows, events] = await Promise.all([
     many(`SELECT * FROM signals ORDER BY ts DESC LIMIT 1`),
-    many(`SELECT id, ts, decision, symbol, status, reasons FROM trade_decisions ORDER BY ts DESC LIMIT 5`),
-    many(`SELECT id, mode, symbol, quantity, entry_price, current_price, stop_loss, target, status FROM positions WHERE status = 'OPEN' LIMIT 5`),
-    many(`SELECT ts, level, category, message FROM system_events ORDER BY ts DESC LIMIT 10`),
+    many(`SELECT id, ts, decision, symbol, status, reasons, mode FROM trade_decisions WHERE mode = $1 ORDER BY ts DESC LIMIT 5`, [mode]),
+    many(`SELECT id, mode, symbol, quantity, entry_price, current_price, stop_loss, target, status FROM positions WHERE mode = $1 AND status = 'OPEN' LIMIT 5`, [mode]),
+    many(`SELECT ts, level, category, message FROM system_events
+           WHERE mode = $1 OR (mode IS NULL AND category NOT IN ('execution', 'risk'))
+           ORDER BY ts DESC LIMIT 10`, [mode]),
   ]);
   const context = {
     kind,
+    mode,
     latest_signal: signalRows[0] ?? null,
     recent_decisions: decisionRows,
     open_positions: positionRows,
@@ -109,9 +118,9 @@ export async function explainDecision(kind = 'decision') {
   try {
     const result = await generate({ prompt });
     await query(
-      `INSERT INTO ai_analyses (kind, model, prompt_summary, output, grounded_on, agreement)
-       VALUES ($1,$2,$3,$4,$5,$6)`,
-      [kind, result.model, `${kind} explanation requested`, result.text, JSON.stringify(context), 'explanation_only'],
+      `INSERT INTO ai_analyses (kind, model, prompt_summary, output, grounded_on, agreement, mode)
+       VALUES ($1,$2,$3,$4,$5,$6,$7)`,
+      [kind, result.model, `${kind} explanation requested`, result.text, JSON.stringify(context), 'explanation_only', mode],
     );
     return { ok: true, model: result.model, output: result.text, grounded_on: context };
   } catch (error) {
@@ -120,15 +129,16 @@ export async function explainDecision(kind = 'decision') {
 }
 
 export async function chat(message, conversationId = null) {
-  const positions = await many(`SELECT symbol, quantity, entry_price, current_price, status FROM positions WHERE status = 'OPEN' LIMIT 5`);
-  const decisions = await many(`SELECT ts, decision, symbol, status, reasons FROM trade_decisions ORDER BY ts DESC LIMIT 3`);
-  const context = { open_positions: positions, recent_decisions: decisions, conversation_id: conversationId };
+  const mode = await activeMode();
+  const positions = await many(`SELECT symbol, quantity, entry_price, current_price, status, mode FROM positions WHERE mode = $1 AND status = 'OPEN' LIMIT 5`, [mode]);
+  const decisions = await many(`SELECT ts, decision, symbol, status, reasons, mode FROM trade_decisions WHERE mode = $1 ORDER BY ts DESC LIMIT 3`, [mode]);
+  const context = { mode, open_positions: positions, recent_decisions: decisions, conversation_id: conversationId };
   const prompt = `Operator question: ${String(message || '').slice(0, 2000)}\n\nGROUNDED ENGINE DATA (JSON):\n${JSON.stringify(context, null, 2).slice(0, 10000)}`;
   const result = await generate({ prompt });
   await query(
-    `INSERT INTO ai_analyses (kind, model, prompt_summary, output, grounded_on, agreement)
-     VALUES ('chat',$1,$2,$3,$4,'assistant')`,
-    [result.model, String(message || '').slice(0, 200), result.text, JSON.stringify(context)],
+    `INSERT INTO ai_analyses (kind, model, prompt_summary, output, grounded_on, agreement, mode)
+     VALUES ('chat',$1,$2,$3,$4,'assistant',$5)`,
+    [result.model, String(message || '').slice(0, 200), result.text, JSON.stringify(context), mode],
   );
   return {
     conversation_id: conversationId ?? 1,
@@ -139,8 +149,14 @@ export async function chat(message, conversationId = null) {
   };
 }
 
-export async function recentAnalyses(limit = 20) {
-  return many(`SELECT id, ts, kind, model, output, agreement FROM ai_analyses ORDER BY ts DESC LIMIT $1`, [limit]);
+export async function recentAnalyses(limit = 20, mode = null) {
+  if (mode === 'paper' || mode === 'live') {
+    return many(
+      `SELECT id, ts, kind, model, output, agreement, mode FROM ai_analyses WHERE mode = $2 ORDER BY ts DESC LIMIT $1`,
+      [limit, mode],
+    );
+  }
+  return many(`SELECT id, ts, kind, model, output, agreement, mode FROM ai_analyses ORDER BY ts DESC LIMIT $1`, [limit]);
 }
 
 export async function logAiFailure(message, error) {

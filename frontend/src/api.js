@@ -133,10 +133,12 @@ export const api = {
   validateStrategy: (id) => request(`/strategies/${id}/validate`, { method: 'POST' }),
   deleteStrategy: (id) => request(`/strategies/${id}`, { method: 'DELETE' }),
 
-  riskLimits: () => request('/risk/limits'),
-  updateRiskLimits: (body) => request('/risk/limits', { method: 'PUT', body }),
-  riskExposure: () => request('/risk/exposure'),
-  setHalt: (active, reason) => request('/risk/halt', { method: 'POST', body: { active, reason } }),
+  riskLimits: (mode) => request(`/risk/limits${mode ? `?mode=${encodeURIComponent(mode)}` : ''}`),
+  updateRiskLimits: (body, mode) =>
+    request(`/risk/limits${mode ? `?mode=${encodeURIComponent(mode)}` : ''}`, { method: 'PUT', body }),
+  riskExposure: (mode) => request(`/risk/exposure${mode ? `?mode=${encodeURIComponent(mode)}` : ''}`),
+  setHalt: (active, reason, mode) =>
+    request('/risk/halt', { method: 'POST', body: { active, reason, ...(mode ? { mode } : {}) } }),
   emergencyLock: () => request('/risk/emergency-lock'),
   setEmergencyLock: (active, reason) =>
     request('/risk/emergency-lock', { method: 'POST', body: { active, reason } }),

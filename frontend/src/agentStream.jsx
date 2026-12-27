@@ -19,8 +19,12 @@ export function AgentStreamProvider({ children }) {
   const refreshMsRef = useRef(null)
   const refreshInFlightRef = useRef(null)
 
-  const refresh = useCallback(async () => {
-    if (refreshInFlightRef.current) return refreshInFlightRef.current
+  const refresh = useCallback(async (options = {}) => {
+    const force = options?.force === true
+    if (refreshInFlightRef.current) {
+      if (!force) return refreshInFlightRef.current
+      await refreshInFlightRef.current.catch(() => null)
+    }
     const started = performance.now()
     const pending = (async () => {
       try {
@@ -30,8 +34,10 @@ export function AgentStreamProvider({ children }) {
           setStatus((previous) => retainUnchanged(previous, withClientMetrics(next, null, refreshMsRef.current)))
           setError(null)
         }
+        return next
       } catch (cause) {
         if (aliveRef.current) setError(cause)
+        return null
       } finally {
         refreshInFlightRef.current = null
       }

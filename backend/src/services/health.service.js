@@ -7,7 +7,7 @@ import { listModels as ollamaModels } from './ai/ollama.service.js';
 import { getCandleCoverage } from './market/candle.service.js';
 import { getCurrentExpiry, getOptionContracts, getNiftySpotInstrument } from './market/instrument.service.js';
 import { getLatestQuoteWithFreshness } from './market/tick.service.js';
-import { lastScannerSnapshot } from './agent/agent.service.js';
+import { lastScannerSnapshot, lastScannerSnapshotMode } from './agent/agent.service.js';
 import { computeRiskLimits, getRiskState, getEmergencyLock, computeDailyPnl } from './risk.service.js';
 import { getMode, getOpenPositions } from './execution/execution.service.js';
 
@@ -74,8 +74,8 @@ export async function getGuards() {
   const mode = await getMode();
   const liveArmed = await getLiveArmedForHealth();
   const broker = await brokerStatus();
-  const limits = await computeRiskLimits(mode);
   const state = await getRiskState(todayIst(), mode);
+  const limits = state.limits;
   const emergency = await getEmergencyLock();
   return {
     mode,
@@ -140,8 +140,7 @@ export async function getDashboardSummary() {
       consecutive_losses: Number(state.consecutive_losses ?? 0),
     },
     counts: {
-      open_paper_positions: (await getOpenPositions('paper')).length,
-      open_live_positions: (await getOpenPositions('live')).length,
+      open_positions: positions.length,
     },
     market: {
       status: angelFeed.status().connected ? 'LIVE' : (isMarketOpen() ? 'STOPPED' : 'CLOSED'),
@@ -166,8 +165,8 @@ export async function getScanSnapshot() {
   const broker = await brokerStatus();
   const feed = angelFeed.status();
   const mode = await getMode();
-  const limits = await computeRiskLimits();
   const riskState = await getRiskState(todayIst(), mode);
+  const limits = riskState.limits;
   const scanDay = todayIst();
   const todayPerf = await one(`SELECT wins, losses FROM daily_performance WHERE day = $1 AND mode = $2`, [scanDay, mode]).catch(() => null);
   const spotInstrument = await getNiftySpotInstrument();
@@ -232,7 +231,7 @@ export async function getScanSnapshot() {
 
   // The scanner is refreshed on a schedule. It is not refreshed here, so the
   // health check stays fast and cannot spend the broker rate budget.
-  const scanner = lastScannerSnapshot() ?? null;
+  const scanner = lastScannerSnapshotMode() === mode ? (lastScannerSnapshot() ?? null) : null;
   if (!scanner) {
     return {
       overall_status: 'PENDING',

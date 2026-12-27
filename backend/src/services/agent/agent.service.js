@@ -72,12 +72,13 @@ export async function setAgentEnabled(enabled, actor = 'operator') {
 }
 
 export async function getAgentConfig() {
-  const limits = await computeRiskLimits();
+  const mode = await getMode();
+  const limits = await computeRiskLimits(mode);
   return {
     capital: limits.capital,
     max_trades_per_day: limits.max_trades_per_day,
     ...limits,
-    mode: await getMode(),
+    mode,
     enabled: await getAgentEnabled(),
     live_trading_enabled: config.liveTradingEnabled,
   };
@@ -320,8 +321,15 @@ export async function analyseMarket({ now = new Date(), capital = null } = {}) {
     calculated_at: new Date(now).toISOString(),
   };
 
-  state.lastSnapshot = scanner;
-  state.lastSnapshotMode = await getMode();
+  scanner.mode = mode;
+  const modeAtEnd = await getMode();
+  if (modeAtEnd === mode) {
+    state.lastSnapshot = scanner;
+    state.lastSnapshotMode = mode;
+  } else {
+    state.lastSnapshot = null;
+    state.lastSnapshotMode = null;
+  }
   state.lastAnalysis = niftyAnalysis;
   state.lastSignal = signal;
   const withQuotes = { CE: ceFinalScan, PE: peFinalScan };
@@ -462,6 +470,11 @@ export async function runCycle({ execute = true, source = 'scheduler', now = new
       } : null,
       reasons: decisionStatus === 'blocked' ? reasons : [],
     };
+    // Never write a decision after the active environment changed during analysis.
+    if ((await getMode()) !== mode) {
+      await logEvent('warn', 'agent', 'Agent cycle skipped because the trading mode changed.', { started_mode: mode }, mode);
+      return { skipped: true, reason: 'Trading mode changed during cycle.', mode };
+    }
     const inserted = await query(
       `INSERT INTO trade_decisions (ts, decision, option_type, instrument_token, symbol, expiry, strike, entry_price, stop_loss,
                                     target, quantity, lots, max_risk, estimated_charges, confidence, status, mode, reasons, invalidations, data_quality,
@@ -502,12 +515,22 @@ export async function runCycle({ execute = true, source = 'scheduler', now = new
         result: riskCalc,
       });
     } catch (error) {
-      await logEvent('warn', 'risk', 'Risk calculation audit row could not be saved.', { error: error.message });
+      await logEvent('warn', 'risk', 'Risk calculation audit row could not be saved.', { error: error.message }, mode);
     }
 
     let execution = null;
     if (decisionStatus === 'executing' && execute && chosen) {
-      if (mode === 'paper') {
+      const activeModeNow = await getMode();
+      if (activeModeNow !== mode) {
+        decisionStatus = 'blocked';
+        reasons.push(`Trading mode changed from ${mode.toUpperCase()} to ${activeModeNow.toUpperCase()} before execution.`);
+        await query(`UPDATE trade_decisions SET status = 'blocked', reasons = $1 WHERE id = $2 AND mode = $3`,
+          [JSON.stringify(reasons), decisionRow.id, mode]);
+        decisionRow.status = 'blocked';
+        await logEvent('warn', 'agent', 'Decision execution blocked: trading mode changed.', {
+          decision_id: decisionRow.id, mode, active_mode: activeModeNow,
+        }, mode);
+      } else if (mode === 'paper') {
         try {
           execution = await placePaperEntry({
             decision: decisionRow,
@@ -519,14 +542,14 @@ export async function runCycle({ execute = true, source = 'scheduler', now = new
             now,
           });
           decisionStatus = 'executed';
-          await query(`UPDATE trade_decisions SET status = 'executed' WHERE id = $1`, [decisionRow.id]);
+          await query(`UPDATE trade_decisions SET status = 'executed' WHERE id = $1 AND mode = $2`, [decisionRow.id, mode]);
           decisionRow.status = 'executed';
         } catch (error) {
           decisionStatus = 'blocked';
           reasons.push(error.message);
-          await query(`UPDATE trade_decisions SET status = 'blocked', reasons = $1 WHERE id = $2`, [JSON.stringify(reasons), decisionRow.id]);
+          await query(`UPDATE trade_decisions SET status = 'blocked', reasons = $1 WHERE id = $2 AND mode = $3`, [JSON.stringify(reasons), decisionRow.id, mode]);
           decisionRow.status = 'blocked';
-          await logEvent('error', 'agent', 'Paper entry failed.', { error: error.message });
+          await logEvent('error', 'agent', 'Paper entry failed.', { error: error.message }, mode);
         }
       } else if (mode === 'live') {
         // Live entries require explicit arming; the execution module verifies fills.
@@ -591,13 +614,20 @@ export async function runCycle({ execute = true, source = 'scheduler', now = new
       execution_status: openView ? 'position_open' : decisionStatus,
     };
     scanner.signal = signal;
-    state.lastSnapshot = scanner;
-    state.lastSnapshotMode = await getMode();
+    const activeAtEnd = await getMode();
+    if (activeAtEnd === mode) {
+      state.lastSnapshot = scanner;
+      state.lastSnapshotMode = mode;
+    } else {
+      // Do not publish an analysis built for the previous environment.
+      state.lastSnapshot = null;
+      state.lastSnapshotMode = null;
+    }
     state.lastCycleAt = new Date(now).toISOString();
     state.lastCycleMs = Date.now() - started;
     state.lastError = null;
     if (decisionStatus !== 'blocked') {
-      await audit('agent', 'decision', 'trade_decisions', decisionRow.id, { decision, status: decisionStatus });
+      await audit('agent', 'decision', 'trade_decisions', decisionRow.id, { decision, status: decisionStatus }, mode);
     }
     return {
       ok: true,
@@ -700,10 +730,10 @@ export async function getAgentStatus() {
   const mode = await getMode();
   const stateMode = mode === 'live' ? 'live' : 'paper';
   const [enabled, liveArmed, broker, positions, decisions, riskState, events] = await Promise.all([
-    getAgentEnabled(), getLiveArmed(), brokerStatus(), getOpenPositions(stateMode), getRecentDecisions(25),
-    getRiskState(todayIst(), stateMode), recentEvents(30),
+    getAgentEnabled(), getLiveArmed(), brokerStatus(), getOpenPositions(stateMode), getRecentDecisions(25, stateMode),
+    getRiskState(todayIst(), stateMode), recentEvents(30, stateMode),
   ]);
-  let scanner = state.lastSnapshot;
+  let scanner = lastScannerSnapshotMode() === stateMode ? state.lastSnapshot : null;
   if (!scanner) {
     try {
       const analysis = await analyseMarket();
@@ -782,7 +812,7 @@ export async function getAgentStatus() {
     positions: positionList,
     decisions,
     activity: events.map((row) => ({
-      id: row.id, ts: row.ts, action: `${row.category}: ${row.message}`, detail: row.detail ? JSON.stringify(row.detail) : row.message,
+      id: row.id, ts: row.ts, mode: row.mode ?? null, action: `${row.category}: ${row.message}`, detail: row.detail ? JSON.stringify(row.detail) : row.message,
     })),
     market: {
       spot,
@@ -847,6 +877,12 @@ export async function runCycleManual({ execute = false } = {}) {
 export async function agentConfigUpdate(body, actor = 'operator') {
   if (body.capital !== undefined) {
     const { setCapital, setMaxTradesPerDay } = await import('../risk.service.js');
+    const mode = await getMode();
+    if (mode === 'live') {
+      const error = new Error('Live capital comes from Angel One RMS and cannot be changed manually.');
+      error.status = 422;
+      throw error;
+    }
     await setCapital(body.capital, actor);
     if (body.max_trades_per_day !== undefined) await setMaxTradesPerDay(body.max_trades_per_day, actor);
   }

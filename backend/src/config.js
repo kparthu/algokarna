@@ -1,4 +1,5 @@
 import 'dotenv/config';
+import crypto from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
@@ -11,7 +12,7 @@ function loadRuntime() {
   try {
     return JSON.parse(readFileSync(path.join(PROJECT_DIR, 'scripts', 'runtime.json'), 'utf8'));
   } catch {
-    return { api: { host: '127.0.0.1', port: 8000 }, frontend: { host: '127.0.0.1', port: 5170 } };
+    return { api: { host: '127.0.0.1', port: 8787 }, frontend: { host: '127.0.0.1', port: 5170 } };
   }
 }
 
@@ -28,15 +29,19 @@ function num(value, fallback) {
   return Number.isFinite(parsed) ? parsed : fallback;
 }
 
+const startInLive = bool(env.KARNA_START_IN_LIVE, false);
+const configuredTradingMode = (env.KARNA_TRADING_MODE || 'paper').toLowerCase();
+
 export const config = {
   appName: 'K.A.R.N.A.',
   appVersion: '2.0.0',
+  bootId: crypto.randomUUID(),
   environment: env.KARNA_ENVIRONMENT || 'development',
   timezone: env.KARNA_TIMEZONE || 'Asia/Kolkata',
   // PostgreSQL connection string (node-postgres format).
   databaseUrl: env.KARNA_DATABASE_URL || 'postgresql://postgres@127.0.0.1:5433/karna_rebuild',
   apiHost: env.KARNA_API_HOST || runtime.api?.host || '127.0.0.1',
-  apiPort: num(env.KARNA_API_PORT, num(runtime.api?.port, 8000)),
+  apiPort: num(env.KARNA_API_PORT, num(runtime.api?.port, 8787)),
   frontendHost: runtime.frontend?.host || '127.0.0.1',
   frontendPort: num(runtime.frontend?.port, 5170),
   corsOrigins: (env.KARNA_CORS_ORIGINS || '')
@@ -64,8 +69,9 @@ export const config = {
   // AES-256-GCM key for broker credential encryption (base64, 32 bytes).
   credentialEncryptionKey: env.KARNA_CREDENTIAL_ENCRYPTION_KEY || null,
 
-  tradingMode: (env.KARNA_TRADING_MODE || 'paper').toLowerCase(),
+  tradingMode: startInLive ? 'live' : configuredTradingMode,
   liveTradingEnabled: bool(env.KARNA_LIVE_TRADING_ENABLED, false),
+  startInLive,
   liveConfirmationPhrase: 'LIVE TRADE',
   defaultStartingCapital: num(env.KARNA_DEFAULT_STARTING_CAPITAL, 6500),
 
@@ -118,5 +124,8 @@ export const config = {
 export function assertSafeConfig() {
   if (config.environment === 'production' && config.tradingMode === 'live' && !config.liveTradingEnabled) {
     throw new Error('Production live mode requested while KARNA_LIVE_TRADING_ENABLED is false.');
+  }
+  if (config.startInLive && !config.liveTradingEnabled) {
+    throw new Error('KARNA_START_IN_LIVE=true requires KARNA_LIVE_TRADING_ENABLED=true.');
   }
 }

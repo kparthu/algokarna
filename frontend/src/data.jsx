@@ -55,8 +55,8 @@ export function CommandDataProvider({ children }) {
   const refresh = useCallback(async () => {
     setState((current) => ({ ...current, refreshing: true }))
     try {
-      const [next] = await Promise.all([loadCommandData(), refreshReadiness()])
-      if (!alive.current) return
+      const [next, readiness] = await Promise.all([loadCommandData(), refreshReadiness()])
+      if (!alive.current) return null
       setState((current) => ({
         ...current,
         ...next,
@@ -64,14 +64,16 @@ export function CommandDataProvider({ children }) {
         refreshing: false,
         error: null,
       }))
+      return { ...next, readiness }
     } catch (cause) {
-      if (!alive.current) return
+      if (!alive.current) return null
       setState((current) => ({
         ...current,
         loading: false,
         refreshing: false,
         error: cause,
       }))
+      return null
     }
   }, [refreshReadiness])
 

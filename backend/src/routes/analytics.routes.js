@@ -10,15 +10,19 @@ import {
 } from '../services/training.service.js';
 import { chat, explainDecision, recentAnalyses } from '../services/ai/ollama.service.js';
 import { analyseMarket } from '../services/agent/agent.service.js';
+import { resolveActiveMode } from '../services/modeScope.service.js';
+import { getRecentDecisions } from '../services/execution/execution.service.js';
 import { one } from '../db.js';
 
 export const reportsRouter = Router();
 reportsRouter.get('/summary', requireAuth, asyncRoute(async (req, res) => {
-  const summary = await reportSummary(req.query.period || 'daily', req.query.mode || 'paper');
+  const mode = await resolveActiveMode(req.query.mode);
+  const summary = await reportSummary(req.query.period || 'daily', mode);
   res.json({ ...summary, strategies: await strategyPerformance() });
 }));
 reportsRouter.get('/export.csv', requireAuth, asyncRoute(async (req, res) => {
-  const csv = await exportCsv(req.query.period || 'daily', req.query.mode || 'paper');
+  const mode = await resolveActiveMode(req.query.mode);
+  const csv = await exportCsv(req.query.period || 'daily', mode);
   res.setHeader('Content-Type', 'text/csv');
   res.setHeader('Content-Disposition', 'attachment; filename="karna-report.csv"');
   res.send(csv);
@@ -98,8 +102,10 @@ learningRouter.post('/models', requireAuth, requireCsrf, asyncRoute(async (_req,
 
 export const intelligenceRouter = Router();
 intelligenceRouter.get('/context', requireAuth, asyncRoute(async (_req, res) => {
+  const mode = await resolveActiveMode();
   const analysis = await analyseMarket();
   res.json({
+    mode,
     signal: analysis.signal,
     nifty_analysis: {
       direction: analysis.niftyAnalysis.direction,
@@ -107,15 +113,17 @@ intelligenceRouter.get('/context', requireAuth, asyncRoute(async (_req, res) => 
       volatility: analysis.niftyAnalysis.volatility,
       indicators: analysis.niftyAnalysis.indicators,
     },
-    latest_analysis: await recentAnalyses(5),
+    latest_analysis: await recentAnalyses(5, mode),
   });
 }));
 intelligenceRouter.get('/decisions', requireAuth, asyncRoute(async (_req, res) => {
-  res.json({ decisions: await (await import('../services/execution/execution.service.js')).getRecentDecisions(50) });
+  const mode = await resolveActiveMode();
+  res.json({ mode, decisions: await getRecentDecisions(50, mode) });
 }));
 intelligenceRouter.post('/decide', requireAuth, requireCsrf, asyncRoute(async (_req, res) => {
+  const mode = await resolveActiveMode();
   const analysis = await analyseMarket();
-  res.json({ signal: analysis.signal, explanation: await explainDecision('intelligence') });
+  res.json({ mode, signal: analysis.signal, explanation: await explainDecision('intelligence') });
 }));
 
 export const chatRouter = Router();

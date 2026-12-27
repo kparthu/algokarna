@@ -6,6 +6,7 @@ import { getHealth, getGuards, getSchedulerStatus, getDashboardSummary, getReadi
 import { listModels, setModelPreference, recentAnalyses, explainDecision } from '../services/ai/ollama.service.js';
 import { ping } from '../db.js';
 import { config } from '../config.js';
+import { resolveActiveMode } from '../services/modeScope.service.js';
 
 export const publicRouter = Router();
 publicRouter.get('/config', asyncRoute(async (_req, res) => {
@@ -37,7 +38,8 @@ systemRouter.put('/ai/preference', requireAuth, requireCsrf, asyncRoute(async (r
   res.json(await setModelPreference(req.body?.model));
 }));
 systemRouter.get('/ai/analyses', requireAuth, asyncRoute(async (_req, res) => {
-  res.json({ analyses: await recentAnalyses(30) });
+  const mode = await resolveActiveMode();
+  res.json({ mode, analyses: await recentAnalyses(30, mode) });
 }));
 systemRouter.post('/ai/explain', requireAuth, requireCsrf, asyncRoute(async (req, res) => {
   res.json(await explainDecision(req.body?.kind || 'decision'));

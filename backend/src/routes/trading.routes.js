@@ -2,7 +2,7 @@ import { Router } from 'express';
 import { asyncRoute } from '../lib/errors.js';
 import { requireAuth, requireCsrf } from '../middleware/auth.js';
 import {
-  riskLimitsPayload, updateRiskLimits, riskExposure, setHalt, getRiskState, computeRiskLimits,
+  riskLimitsPayload, updateRiskLimits, riskExposure, setHalt, getRiskState,
   getEmergencyLock, setEmergencyLock,
 } from '../services/risk.service.js';
 import { getPerformanceIntelligence, listPerformanceSnapshots } from '../services/performance.service.js';
@@ -17,23 +17,28 @@ import { many } from '../db.js';
 import { todayIst } from '../lib/time.js';
 import { brokerStatus } from '../services/broker/broker.service.js';
 import { config } from '../config.js';
+import { resolveActiveMode } from '../services/modeScope.service.js';
 
 export const riskRouter = Router();
 
-riskRouter.get('/limits', requireAuth, asyncRoute(async (_req, res) => {
-  res.json(await riskLimitsPayload());
+riskRouter.get('/limits', requireAuth, asyncRoute(async (req, res) => {
+  const mode = await resolveActiveMode(req.query.mode);
+  res.json(await riskLimitsPayload(mode));
 }));
 
 riskRouter.put('/limits', requireAuth, requireCsrf, asyncRoute(async (req, res) => {
-  res.json(await updateRiskLimits(req.body, req.user?.username));
+  const mode = await resolveActiveMode(req.query.mode ?? req.body?.mode ?? null);
+  res.json(await updateRiskLimits(req.body, req.user?.username, mode));
 }));
 
 riskRouter.get('/exposure', requireAuth, asyncRoute(async (req, res) => {
-  res.json(await riskExposure(req.query.mode || 'paper'));
+  const mode = await resolveActiveMode(req.query.mode);
+  res.json(await riskExposure(mode));
 }));
 
 riskRouter.post('/halt', requireAuth, requireCsrf, asyncRoute(async (req, res) => {
-  res.json(await setHalt(req.body?.active, req.body?.reason, req.body?.mode || 'paper', req.user?.username));
+  const mode = await resolveActiveMode(req.body?.mode ?? null);
+  res.json(await setHalt(req.body?.active, req.body?.reason, mode, req.user?.username));
 }));
 
 riskRouter.get('/emergency-lock', requireAuth, asyncRoute(async (_req, res) => {
@@ -45,15 +50,18 @@ riskRouter.post('/emergency-lock', requireAuth, requireCsrf, asyncRoute(async (r
 }));
 
 riskRouter.get('/performance', requireAuth, asyncRoute(async (req, res) => {
-  res.json(await getPerformanceIntelligence({ mode: req.query.mode || 'paper', persist: false }));
+  const mode = await resolveActiveMode(req.query.mode);
+  res.json(await getPerformanceIntelligence({ mode, persist: false }));
 }));
 
 riskRouter.get('/performance/snapshots', requireAuth, asyncRoute(async (req, res) => {
-  res.json({ snapshots: await listPerformanceSnapshots(req.query.mode || 'paper') });
+  const mode = await resolveActiveMode(req.query.mode);
+  res.json({ mode, snapshots: await listPerformanceSnapshots(mode) });
 }));
 
 riskRouter.post('/performance/snapshot', requireAuth, requireCsrf, asyncRoute(async (req, res) => {
-  res.json(await getPerformanceIntelligence({ mode: req.body?.mode || 'paper', persist: true, actor: req.user?.username }));
+  const mode = await resolveActiveMode(req.body?.mode ?? null);
+  res.json(await getPerformanceIntelligence({ mode, persist: true, actor: req.user?.username }));
 }));
 
 riskRouter.get('/quality-weights', requireAuth, asyncRoute(async (_req, res) => {
@@ -67,7 +75,7 @@ riskRouter.put('/quality-weights', requireAuth, requireCsrf, asyncRoute(async (r
 export const paperRouter = Router();
 
 paperRouter.get('/summary', requireAuth, asyncRoute(async (_req, res) => {
-  const mode = 'paper';
+  const mode = await resolveActiveMode('paper');
   const state = await getRiskState(todayIst(), mode);
   const limits = state.limits;
   const positions = await getOpenPositions(mode);
@@ -87,10 +95,12 @@ paperRouter.get('/summary', requireAuth, asyncRoute(async (_req, res) => {
 }));
 
 paperRouter.get('/ledger', requireAuth, asyncRoute(async (_req, res) => {
+  await resolveActiveMode('paper');
   res.json(await getPaperLedger());
 }));
 
 paperRouter.post('/ledger/deposits', requireAuth, requireCsrf, asyncRoute(async (req, res) => {
+  await resolveActiveMode('paper');
   const { setCapital, getCapital } = await import('../services/risk.service.js');
   const amount = Number(req.body?.amount);
   if (!Number.isFinite(amount) || amount <= 0) {
@@ -106,6 +116,7 @@ paperRouter.post('/ledger/deposits', requireAuth, requireCsrf, asyncRoute(async 
 }));
 
 paperRouter.post('/ledger/withdrawals', requireAuth, requireCsrf, asyncRoute(async (req, res) => {
+  await resolveActiveMode('paper');
   const { setCapital, getCapital } = await import('../services/risk.service.js');
   const amount = Number(req.body?.amount);
   const current = await getCapital();
@@ -122,28 +133,33 @@ paperRouter.post('/ledger/withdrawals', requireAuth, requireCsrf, asyncRoute(asy
 }));
 
 paperRouter.get('/positions', requireAuth, asyncRoute(async (_req, res) => {
-  res.json({ positions: await getOpenPositions('paper') });
+  await resolveActiveMode('paper');
+  res.json({ mode: 'paper', positions: await getOpenPositions('paper') });
 }));
 
 paperRouter.get('/orders', requireAuth, asyncRoute(async (_req, res) => {
+  await resolveActiveMode('paper');
   const orders = await many(`SELECT * FROM orders WHERE mode = 'paper' ORDER BY id DESC LIMIT 100`);
-  res.json({ orders });
+  res.json({ mode: 'paper', orders });
 }));
 
 paperRouter.post('/orders', requireAuth, requireCsrf, asyncRoute(async (req, res) => {
+  await resolveActiveMode('paper');
   res.json(await placePaperOrderManual(req.body));
 }));
 
 paperRouter.post('/positions/:id/close', requireAuth, requireCsrf, asyncRoute(async (req, res) => {
-  res.json(await closePosition(Number(req.params.id), { reason: req.body?.reason || 'MANUAL_EXIT', mode: 'paper' }));
+  const mode = await resolveActiveMode('paper');
+  res.json({ mode, position: await closePosition(Number(req.params.id), { reason: req.body?.reason || 'MANUAL_EXIT', mode }) });
 }));
 
 export const liveRouter = Router();
 
 liveRouter.get('/status', requireAuth, asyncRoute(async (_req, res) => {
+  const mode = await resolveActiveMode('live');
   const broker = await brokerStatus();
   res.json({
-    mode: await getMode(),
+    mode,
     live_trading_enabled: config.liveTradingEnabled,
     live_armed: await getLiveArmed(),
     broker_state: broker.state,
@@ -162,11 +178,13 @@ liveRouter.post('/disarm', requireAuth, requireCsrf, asyncRoute(async (req, res)
 }));
 
 liveRouter.get('/orders', requireAuth, asyncRoute(async (_req, res) => {
-  res.json({ orders: await many(`SELECT * FROM orders WHERE mode = 'live' ORDER BY id DESC LIMIT 100`) });
+  await resolveActiveMode('live');
+  res.json({ mode: 'live', orders: await many(`SELECT * FROM orders WHERE mode = 'live' ORDER BY id DESC LIMIT 100`) });
 }));
 
 liveRouter.get('/positions', requireAuth, asyncRoute(async (_req, res) => {
-  res.json({ positions: await getOpenPositions('live') });
+  await resolveActiveMode('live');
+  res.json({ mode: 'live', positions: await getOpenPositions('live') });
 }));
 
 liveRouter.post('/order', requireAuth, requireCsrf, asyncRoute(async (_req, _res) => {
@@ -180,15 +198,18 @@ liveRouter.post('/sync/orders', requireAuth, requireCsrf, asyncRoute(async (_req
 }));
 
 liveRouter.post('/sync/positions', requireAuth, requireCsrf, asyncRoute(async (_req, res) => {
-  res.json({ ok: true, positions: await getOpenPositions('live'), note: 'Live positions are created only from verified broker fills.' });
+  await resolveActiveMode('live');
+  res.json({ ok: true, mode: 'live', positions: await getOpenPositions('live'), note: 'Live positions are created only from verified broker fills.' });
 }));
 
 export const journalRouter = Router();
 
 journalRouter.get('/', requireAuth, asyncRoute(async (req, res) => {
-  res.json({ journal: await journalRows(req.query.mode || 'paper', req.query.outcome || null) });
+  const mode = await resolveActiveMode(req.query.mode);
+  res.json({ mode, journal: await journalRows(mode, req.query.outcome || null) });
 }));
 
 journalRouter.get('/stats', requireAuth, asyncRoute(async (req, res) => {
-  res.json(await journalStats(req.query.mode || 'paper'));
+  const mode = await resolveActiveMode(req.query.mode);
+  res.json(await journalStats(mode));
 }));

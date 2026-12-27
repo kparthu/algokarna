@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { api } from '../api'
+import { useModeTransition } from '../modeTransition'
 
 export default function LivePositionModeWait({ open, onComplete, onCancel }) {
   const [positions, setPositions] = useState([])
@@ -8,6 +9,9 @@ export default function LivePositionModeWait({ open, onComplete, onCancel }) {
   const [error, setError] = useState(null)
   const completeRef = useRef(onComplete)
   const cancelRef = useRef(onCancel)
+  const { switchMode } = useModeTransition()
+  const switchModeRef = useRef(switchMode)
+  switchModeRef.current = switchMode
 
   useEffect(() => { completeRef.current = onComplete }, [onComplete])
   useEffect(() => { cancelRef.current = onCancel }, [onCancel])
@@ -35,8 +39,14 @@ export default function LivePositionModeWait({ open, onComplete, onCancel }) {
 
         if (openRows.length === 0) {
           setSwitching(true)
-          await api.setAgentMode('paper')
-          if (active) completeRef.current?.()
+          const result = await switchModeRef.current('paper')
+          if (!active) return
+          if (result?.ok) {
+            completeRef.current?.()
+          } else {
+            setSwitching(false)
+            setError(result?.error || 'Paper mode activation failed.')
+          }
         }
       } catch (cause) {
         if (active) {

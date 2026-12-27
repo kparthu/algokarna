@@ -8,6 +8,7 @@ import { istParts, useIstClock } from '../time'
 import { StatusTag, Plate, statusText } from '../ui'
 import { api } from '../api'
 import { AgentStreamProvider, useAgentStream } from '../agentStream'
+import { ModeTransitionProvider, useModeTransition } from '../modeTransition'
 import ContextNav from './ContextNav'
 import LivePositionModeWait from './LivePositionModeWait'
 import TradeReadinessChecklist from './TradeReadinessChecklist'
@@ -244,6 +245,8 @@ function PnlPlate({ agentStatus, summary }) {
   const unrealised = agentStatus?.pnl?.unrealised ?? 0
   const pnl = realised == null ? null : Number(realised) + Number(unrealised)
   const live = agentStatus?.mode === 'live'
+  const configuredCapital = agentStatus?.capital?.configured ?? summary?.paper_account?.starting_capital
+  const availableCapital = agentStatus?.capital?.available ?? summary?.paper_account?.available_cash
   return (
     <Plate title="TODAY'S P&L" className="" bodyClassName="" right={<span style={{ fontFamily: 'var(--mono)', fontSize: 9, letterSpacing: '0.16em', color: live ? 'var(--green)' : 'var(--orange)' }}>{live ? 'LIVE' : 'PAPER'}</span>} >
       <span style={{ fontSize: 30, fontWeight: 'bold', display: 'block', textAlign: 'center', color: (pnl ?? 0) > 0 ? '#03b903' : (pnl ?? 0) === 0 ? 'var(--orange)' : '#ff1e00' }}>
@@ -251,39 +254,28 @@ function PnlPlate({ agentStatus, summary }) {
       </span>
       <div style={{ display: 'flex', justifyContent: 'space-between', gap: 8, marginTop: 0, fontSize: 12 }}>
         <span>Configured capital</span>
-        <span className="mono">₹{(agentStatus?.capital?.configured ?? summary?.paper_account?.starting_capital ?? 6500).toLocaleString('en-IN')}</span>
+        <span className="mono">{configuredCapital == null ? '—' : `₹${Number(configuredCapital).toLocaleString('en-IN')}`}</span>
       </div>
       <div style={{ display: 'flex', justifyContent: 'space-between', gap: 8, fontSize: 12 }}>
         <span>Available</span>
-        <span className="mono" style={{ color: (agentStatus?.capital?.available ?? summary?.paper_account?.available_cash ?? 0) < 0 ? 'var(--red)' : 'inherit' }}>₹{(agentStatus?.capital?.available ?? summary?.paper_account?.available_cash ?? 0).toLocaleString('en-IN')}</span>
+        <span className="mono" style={{ color: (Number(availableCapital ?? 0)) < 0 ? 'var(--red)' : 'inherit' }}>{availableCapital == null ? '—' : `₹${Number(availableCapital).toLocaleString('en-IN')}`}</span>
       </div>
     </Plate>
   )
 }
 
 function CommandBar({ summary, health, config, refresh, error, logout, mobilePanel, onOpenPanel }) {
-  const { status: agentStatus, connected, setPendingMode, refresh: refreshAgent } = useAgentStream()
-  const [modeBusy, setModeBusy] = useState(false)
+  const { status: agentStatus, connected, refresh: refreshAgent } = useAgentStream()
+  const { switchMode, switching, target: switchingTarget } = useModeTransition()
   const [modeError, setModeError] = useState(null)
-  const targetModeRef = useRef(null)
   const [livePromptOpen, setLivePromptOpen] = useState(false)
   const [paperWaitOpen, setPaperWaitOpen] = useState(false)
   const [livePhrase, setLivePhrase] = useState('')
   const database = component(health, 'postgres')
   const account = summary?.paper_account
-  const positions = summary?.counts?.open_paper_positions ?? 0
+  const positions = summary?.counts?.open_positions ?? 0
   const probe = health ? new Date(health.checked_at).toLocaleTimeString('en-GB', { hour12: false }) : '—'
   const live = agentStatus?.mode === 'live'
-
-  useEffect(() => {
-    if (!modeBusy || !targetModeRef.current) return
-    const targetLive = targetModeRef.current === 'live'
-    if (live === targetLive) {
-      setModeBusy(false)
-      targetModeRef.current = null
-      setPendingMode(null)
-    }
-  }, [live, modeBusy])
 
   useEffect(() => {
     if (agentStatus?.paper_switch_pending) setPaperWaitOpen(true)
@@ -291,23 +283,15 @@ function CommandBar({ summary, health, config, refresh, error, logout, mobilePan
 
   const toggleMode = async () => {
     setModeError(null)
+    if (switching) return
     if (live) {
-      targetModeRef.current = 'paper'
-      setPendingMode('paper')
-      setModeBusy(true)
-      try {
-        await api.setAgentMode('paper')
-        await refreshAgent()
-        await refresh()
-      } catch (cause) {
-        if (cause.status === 409 && /paper mode is waiting for live position/i.test(cause.message || '')) {
+      const result = await switchMode('paper')
+      if (!result.ok) {
+        if (result.cause?.status === 409 && /paper mode is waiting for live position/i.test(result.cause?.message || '')) {
           setPaperWaitOpen(true)
         } else {
-          setModeError(cause.message || 'Could not switch to paper.')
+          setModeError(result.error || 'Could not switch to paper.')
         }
-        targetModeRef.current = null
-        setPendingMode(null)
-        setModeBusy(false)
       }
       return
     }
@@ -320,21 +304,11 @@ function CommandBar({ summary, health, config, refresh, error, logout, mobilePan
       setModeError('Confirmation phrase did not match.')
       return
     }
+    if (switching) return
     setLivePromptOpen(false)
-    targetModeRef.current = 'live'
-    setPendingMode('live')
-    setModeBusy(true)
     setModeError(null)
-    try {
-      await api.setAgentMode('live', livePhrase.trim())
-      await refreshAgent()
-      await refresh()
-    } catch (cause) {
-      setModeError(cause.message || 'Live mode was refused.')
-      targetModeRef.current = null
-      setPendingMode(null)
-      setModeBusy(false)
-    }
+    const result = await switchMode('live', livePhrase.trim())
+    if (!result.ok) setModeError(result.error || 'Live mode was refused.')
   }
 
   const finishPaperWait = async () => {
@@ -383,8 +357,9 @@ function CommandBar({ summary, health, config, refresh, error, logout, mobilePan
           type="button"
           className="sprite-btn mode-toggle"
           onClick={toggleMode}
-          disabled={modeBusy}
-          title={modeError || (live ? 'Return to paper trading' : 'Authorize live trading')}
+          disabled={switching}
+          aria-busy={switching}
+          title={modeError || (switching ? `Switching to ${String(switchingTarget).toUpperCase()}` : (live ? 'Return to paper trading' : 'Authorize live trading'))}
           aria-label={live ? 'Switch to paper trading' : 'Authorize live trading'}
         >
           <svg className="cmd-icon" viewBox="0 0 24 24" aria-hidden="true">
@@ -451,7 +426,7 @@ function CommandBar({ summary, health, config, refresh, error, logout, mobilePan
             {modeError && <p className="live-auth-error">{modeError}</p>}
             <div className="live-auth-actions">
               <button type="button" className="angle-btn live-auth-cancel" onClick={() => setLivePromptOpen(false)}>CANCEL</button>
-              <button type="button" className="angle-btn danger live-auth-confirm" onClick={confirmLive} disabled={modeBusy}>{modeBusy ? 'ARMING' : 'CONFIRM'}</button>
+              <button type="button" className="angle-btn danger live-auth-confirm" onClick={confirmLive} disabled={switching}>{switching ? 'ARMING' : 'CONFIRM'}</button>
             </div>
           </div>
           <div className="live-auth-stripe" />
@@ -571,7 +546,12 @@ function AlertStack({ alerts }) {
 function ConsoleFrame() {
   const { session, logout } = useAuth()
   const { summary, health, config, refresh, error, readiness, readinessError } = useCommandData()
-  const { status: agentStatus, refresh: refreshAgent, setPendingMode } = useAgentStream()
+  const { status: agentStatus, refresh: refreshAgent } = useAgentStream()
+  const activeMode = agentStatus?.mode ?? summary?.mode ?? null
+  const scopedReadiness = readiness && activeMode && readiness.mode === activeMode ? readiness : null
+  const scopedReadinessError = readinessError || (readiness && activeMode && readiness.mode !== activeMode
+    ? 'Readiness is refreshing for the active mode.'
+    : null)
   const location = useLocation()
   const now = useIstClock(1000)
   const [indexOpen, setIndexOpen] = useState(false)
@@ -634,8 +614,8 @@ function ConsoleFrame() {
       <aside className="dock-right">
         <PnlPlate agentStatus={agentStatus} summary={summary} />
         <TradeReadinessChecklist
-          readiness={readiness}
-          readinessError={readinessError}
+          readiness={scopedReadiness}
+          readinessError={scopedReadinessError}
           agentStatus={agentStatus}
         />
       </aside>
@@ -687,8 +667,8 @@ function ConsoleFrame() {
                 <>
                   <PnlPlate agentStatus={agentStatus} summary={summary} />
                   <TradeReadinessChecklist
-                    readiness={readiness}
-                    readinessError={readinessError}
+                    readiness={scopedReadiness}
+                    readinessError={scopedReadinessError}
                     agentStatus={agentStatus}
                   />
                 </>
@@ -707,7 +687,9 @@ export default function CommandShell() {
   return (
     <CommandDataProvider>
       <AgentStreamProvider>
-        <ConsoleFrame />
+        <ModeTransitionProvider>
+          <ConsoleFrame />
+        </ModeTransitionProvider>
       </AgentStreamProvider>
     </CommandDataProvider>
   )

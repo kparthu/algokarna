@@ -1,63 +1,98 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { GhostButton, PageHead, Plate, Readout, StatusTag } from '../ui'
 import { api } from '../api'
 import { errorText } from '../errors'
+import { useCommandData } from '../data'
+import { filterModeRows, isCurrentModeResponse } from '../modeScope'
 
 const number = new Intl.NumberFormat('en-IN', { maximumFractionDigits: 2 })
 const OUTCOMES = ['', 'win', 'loss', 'breakeven']
 
 export default function Journal() {
-  const [mode, setMode] = useState('paper')
+  const { summary } = useCommandData()
+  const activeMode = summary?.mode?.toLowerCase() === 'live'
+    ? 'live'
+    : summary?.mode?.toLowerCase() === 'paper' ? 'paper' : null
+  const mode = activeMode ?? 'paper'
   const [outcome, setOutcome] = useState('')
   const [trades, setTrades] = useState([])
   const [stats, setStats] = useState(null)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState(null)
+  const requestRef = useRef(0)
+  const modeRef = useRef(activeMode)
+  modeRef.current = activeMode
 
   const load = useCallback(async () => {
+    if (!activeMode) return
+    const requestId = ++requestRef.current
+    setTrades([])
+    setStats(null)
+    setError(null)
     setLoading(true)
     try {
-      const [journal, summary] = await Promise.all([
-        api.journal(mode, outcome || undefined),
-        api.journalStats(mode),
+      const [journal, journalStats] = await Promise.all([
+        api.journal(activeMode, outcome || undefined),
+        api.journalStats(activeMode),
       ])
-      setTrades(journal.trades ?? [])
-      setStats(summary)
+      if (requestId !== requestRef.current || modeRef.current !== activeMode) return
+      if (!isCurrentModeResponse({
+        activeMode,
+        requestedMode: activeMode,
+        payloadMode: journal?.mode,
+        requestId,
+        latestRequestId: requestRef.current,
+      })) return
+      if (!isCurrentModeResponse({
+        activeMode,
+        requestedMode: activeMode,
+        payloadMode: journalStats?.mode,
+        requestId,
+        latestRequestId: requestRef.current,
+      })) return
+      setTrades(filterModeRows(activeMode, journal.journal ?? []))
+      setStats(journalStats)
       setError(null)
     } catch (cause) {
+      if (requestId !== requestRef.current || modeRef.current !== activeMode) return
       setError(errorText(cause, 'Journal could not be loaded.'))
     } finally {
-      setLoading(false)
+      if (requestId === requestRef.current) setLoading(false)
     }
-  }, [mode, outcome])
+  }, [activeMode, outcome])
 
   useEffect(() => {
+    setTrades([])
+    setStats(null)
+    setError(null)
+    if (!activeMode) {
+      setLoading(false)
+      return undefined
+    }
     load()
-  }, [load])
+    return () => { requestRef.current += 1 }
+  }, [load, activeMode])
 
   return (
     <div className="page-block">
       <PageHead
         eyebrow="TRADE JOURNAL · TJ-13"
         title="TRADE JOURNAL"
-        sub="Every closed round trip with its charges and outcome. Paper rows are simulated by the local engine; live rows are written by the Angel One execution path."
+        sub={`Every closed round trip for the active trading mode (${mode.toUpperCase()}) with its charges and outcome. The other mode is never included.`}
         actions={
           <>
             <StatusTag status={mode === 'paper' ? 'pending' : 'offline'} text={mode === 'paper' ? 'SIMULATED' : 'LIVE'} />
-            <GhostButton onClick={load}>{loading ? 'LOADING' : 'REFRESH'}</GhostButton>
+            <GhostButton onClick={load} disabled={!activeMode || loading}>{loading ? 'LOADING' : 'REFRESH'}</GhostButton>
           </>
         }
       />
 
+      {!activeMode && <p className="notice">Waiting for the active trading mode…</p>}
       {error && <p className="inline-alert">{error}</p>}
 
-      <Plate title="FILTERS" code="JOURNAL">
+      <Plate title="FILTERS" code={`${mode.toUpperCase()} ONLY`}>
         <div className="form-actions">
-          {['paper', 'live'].map((item) => (
-            <GhostButton key={item} onClick={() => setMode(item)}>
-              {item.toUpperCase()}{mode === item ? ' ✓' : ''}
-            </GhostButton>
-          ))}
+          <span className="muted-note">mode: {mode.toUpperCase()} · ACTIVE MODE ONLY</span>
           <span className="muted-note">outcome:</span>
           {OUTCOMES.map((item) => (
             <GhostButton key={item || 'all'} onClick={() => setOutcome(item)}>
@@ -86,9 +121,11 @@ export default function Journal() {
       </Plate>
 
       <Plate title="CLOSED TRADES" code={`${trades.length} SHOWN`}>
-        {trades.length === 0 ? (
+        {loading ? (
+          <p className="plate-note">Loading {mode} trades…</p>
+        ) : trades.length === 0 ? (
           <p className="plate-note">
-            No closed trades recorded for this filter. Close a paper position to create one.
+            No closed trades recorded for this filter. Close a {mode} position to create one.
           </p>
         ) : (
           <div className="data-table">

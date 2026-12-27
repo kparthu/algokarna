@@ -42,8 +42,9 @@ function SessionUnavailable({ error, loading, refresh }) {
 }
 
 function RequireAuth({ children }) {
-  const { session, loading, error, refresh } = useAuth()
-  if (loading) return <BootScreen />
+  const { session, loading, error, refresh, bootVisible } = useAuth()
+  if (bootVisible && (loading || !error)) return <BootScreen />
+  if (loading) return null
   if (error) return <SessionUnavailable error={error} loading={loading} refresh={refresh} />
   if (!session?.authenticated) return <Navigate to="/login" replace />
   return children

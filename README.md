@@ -32,7 +32,7 @@ For the hidden background launcher with tray icon:
 powershell -ExecutionPolicy Bypass -File scripts\start-tray.ps1
 ```
 
-`start-all.ps1` starts the Node API (`backend`, port 8000) and the Vite frontend
+`start-all.ps1` starts the Node API (`backend`, port 8787) and the Vite frontend
 (port 5170). `start-backend.ps1` checks PostgreSQL, runs the new SQL migration
 and idempotent seed, then starts `backend/src/server.js`.
 

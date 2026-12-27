@@ -65,7 +65,7 @@ export default function Backtest() {
       setForm((current) => ({
         ...current,
         strategy_id: current.strategy_id || String(strategyData.strategies?.[0]?.id ?? ''),
-        capital: current.capital === '' ? pick('capital') : current.capital,
+        capital: current.capital === '' && Number(limits?.capital) > 0 ? pick('capital') : current.capital,
         stop_loss_pct: current.stop_loss_pct === '' ? pick('stop_loss_pct') : current.stop_loss_pct,
         target_pct: current.target_pct === '' ? pick('target_pct') : current.target_pct,
         trail_activation_pct: current.trail_activation_pct === '' ? pick('trail_activation_pct') : current.trail_activation_pct,
@@ -124,7 +124,7 @@ export default function Backtest() {
         start: form.start,
         end: form.end,
       }
-      if (form.capital !== '') payload.capital = Number(form.capital)
+      if (form.capital !== '' && Number(form.capital) > 0) payload.capital = Number(form.capital)
       if (form.stop_loss_pct !== '') payload.stop_loss_pct = Number(form.stop_loss_pct)
       if (form.target_pct !== '') payload.target_pct = Number(form.target_pct)
       if (priceSource === 'option_premium') {
@@ -151,7 +151,7 @@ export default function Backtest() {
         execution_instrument_token: Number(optionToken),
         dataset_mode: datasetMode,
       }
-      if (form.capital !== '') payload.capital = Number(form.capital)
+      if (form.capital !== '' && Number(form.capital) > 0) payload.capital = Number(form.capital)
       if (form.stop_loss_pct !== '') payload.stop_loss_pct = Number(form.stop_loss_pct)
       if (form.target_pct !== '') payload.target_pct = Number(form.target_pct)
       if (form.trail_activation_pct !== '') payload.trail_activation_pct = Number(form.trail_activation_pct)

@@ -4,6 +4,7 @@ import { GhostButton, Matrix, PageHead, Plate, StatusTag } from '../ui'
 import { useAuth } from '../auth'
 import { useCommandData } from '../data'
 import { useAgentStream } from '../agentStream'
+import { useModeTransition } from '../modeTransition'
 import { api } from '../api'
 import { errorText } from '../errors'
 import BrokerSettings, { BROKER_STATE_LABELS } from '../BrokerSettings'
@@ -22,6 +23,7 @@ export default function Settings() {
   const { session, logout } = useAuth()
   const { config, refresh } = useCommandData()
   const { status, connected, refresh: refreshAgent } = useAgentStream()
+  const { switchMode, switching, respectReducedMotion, systemReduced, setRespectReducedMotion } = useModeTransition()
   const [searchParams] = useSearchParams()
   const requested = searchParams.get('view')
   const view = VIEWS.includes(requested) ? requested : 'general'
@@ -42,7 +44,6 @@ export default function Settings() {
   const [aiBusy, setAiBusy] = useState(false)
   const [aiMessage, setAiMessage] = useState(null)
 
-  const [modeBusy, setModeBusy] = useState(false)
   const [scheduler, setScheduler] = useState(null)
   const [livePromptOpen, setLivePromptOpen] = useState(false)
   const [livePhrase, setLivePhrase] = useState('')
@@ -66,10 +67,18 @@ export default function Settings() {
     api.schedulerStatus().then(setScheduler).catch(() => setScheduler(null))
   }, [])
 
+  const statusMode = status?.mode ?? ''
+  const statusCapital = status?.capital?.configured
+  const statusMaxTrades = status?.trades?.max
+  useEffect(() => {
+    if (!status) return
+    // Refresh mode-specific capital and trade inputs when the mode or capital changes.
+    setCapital(Number(statusCapital) > 0 ? String(statusCapital) : '')
+    setMaxTrades(statusMaxTrades == null ? '' : String(statusMaxTrades))
+  }, [statusMode, statusCapital, statusMaxTrades])
+
   useEffect(() => {
     if (status) {
-      setCapital((current) => current || String(status.capital?.configured ?? ''))
-      setMaxTrades((current) => current || String(status.trades?.max ?? ''))
       setAiLiveFilterEnabled((current) =>
         current === null ? Boolean(status.ai_live_filter_enabled) : current,
       )
@@ -96,10 +105,12 @@ export default function Settings() {
     setError(null)
     try {
       const payload = {}
-      if (capital !== '' && Number(capital) > 0) payload.capital = Number(capital)
+      if (mode !== 'live' && capital !== '' && Number(capital) > 0) payload.capital = Number(capital)
       if (maxTrades !== '' && Number(maxTrades) >= 1) payload.max_trades_per_day = Number(maxTrades)
       if (aiLiveFilterEnabled !== null) payload.ai_live_filter_enabled = aiLiveFilterEnabled
-      await api.setAgentConfig(payload)
+      const updated = await api.setAgentConfig(payload)
+      if (updated?.capital != null) setCapital(Number(updated.capital) > 0 ? String(updated.capital) : '')
+      if (updated?.max_trades_per_day != null) setMaxTrades(String(updated.max_trades_per_day))
       setMessage('Trading parameters saved.')
       await refreshAgent()
       await refresh()
@@ -110,29 +121,17 @@ export default function Settings() {
     }
   }
 
-  const switchMode = async (mode) => {
+  const requestModeSwitch = async (targetMode, phrase = null) => {
     setMessage(null)
     setError(null)
-    if (mode === 'live') {
+    if (switching) return
+    if (targetMode === 'live') {
       setLivePhrase('')
       setLivePromptOpen(true)
       return
     }
-    setModeBusy(true)
-    try {
-      await api.setAgentMode(mode, null)
-      setMessage(mode === 'live' ? 'Live execution armed.' : 'Execution mode set to PAPER.')
-      await refreshAgent()
-      await refresh()
-    } catch (cause) {
-      if (mode === 'paper' && cause.status === 409 && /paper mode is waiting for live position/i.test(cause.message || '')) {
-        await refreshAgent()
-      } else {
-        setError(errorText(cause, 'Mode change was refused.'))
-      }
-    } finally {
-      setModeBusy(false)
-    }
+    const result = await switchMode('paper', phrase)
+    if (!result.ok) setError(result.error || 'Paper mode activation failed.')
   }
 
   const confirmLive = async () => {
@@ -140,20 +139,12 @@ export default function Settings() {
       setError('Confirmation phrase did not match.')
       return
     }
+    if (switching) return
     setLivePromptOpen(false)
-    setModeBusy(true)
     setMessage(null)
     setError(null)
-    try {
-      await api.setAgentMode('live', livePhrase.trim())
-      setMessage('Live execution armed.')
-      await refreshAgent()
-      await refresh()
-    } catch (cause) {
-      setError(errorText(cause, 'Mode change was refused.'))
-    } finally {
-      setModeBusy(false)
-    }
+    const result = await switchMode('live', livePhrase.trim())
+    if (!result.ok) setError(result.error || 'Live mode activation failed.')
   }
 
   const saveAi = async () => {
@@ -173,14 +164,9 @@ export default function Settings() {
   const brokerState = broker ? BROKER_STATE_LABELS[broker.state] ?? broker.state.replace(/_/g, ' ').toUpperCase() : 'PROBING'
   const mode = status?.mode ?? 'paper'
   const limits = status?.limits ?? {}
-  const capitalLimit = Number(status?.capital?.configured)
-  const effectiveMoney = (value) => {
-    if (value == null) return '—'
-    const amount = Number(value)
-    const effective = Number.isFinite(capitalLimit) && capitalLimit > 0
-      ? Math.min(amount, capitalLimit)
-      : amount
-    return `₹${effective.toLocaleString('en-IN')}`
+  const money = (value) => {
+    if (value == null || !Number.isFinite(Number(value))) return '—'
+    return `₹${Number(value).toLocaleString('en-IN', { maximumFractionDigits: 2 })}`
   }
 
   return (
@@ -207,11 +193,11 @@ export default function Settings() {
               ]}
             />
             <div className="form-actions">
-              <GhostButton onClick={() => switchMode('paper')} disabled={modeBusy || mode === 'paper'}>
+              <GhostButton onClick={() => requestModeSwitch('paper')} disabled={switching || mode === 'paper'}>
                 GO PAPER
               </GhostButton>
-              <GhostButton onClick={() => switchMode('live')} disabled={modeBusy || mode === 'live'}>
-                {modeBusy ? 'SWITCHING' : 'GO LIVE'}
+              <GhostButton onClick={() => requestModeSwitch('live')} disabled={switching || mode === 'live'}>
+                {switching ? 'SWITCHING' : 'GO LIVE'}
               </GhostButton>
               <span className="muted-note">The application always starts in PAPER. Live requires credentials, a session and the phrase.</span>
             </div>
@@ -230,10 +216,28 @@ export default function Settings() {
                 {error && <p style={{ color: '#ff6b6b', marginBottom: 8 }}>{error}</p>}
                 <div style={{ display: 'flex', gap: 8, justifyContent: 'flex-end' }}>
                   <GhostButton onClick={() => setLivePromptOpen(false)}>CANCEL</GhostButton>
-                  <GhostButton onClick={confirmLive} disabled={modeBusy}>{modeBusy ? 'ARMING' : 'CONFIRM'}</GhostButton>
+                  <GhostButton onClick={confirmLive} disabled={switching}>{switching ? 'ARMING' : 'CONFIRM'}</GhostButton>
                 </div>
               </div>
             )}
+          </Plate>
+
+          <Plate title="MOTION" code="THIS BROWSER">
+            <div className="motion-setting">
+              <label className="motion-toggle">
+                <input
+                  type="checkbox"
+                  checked={respectReducedMotion}
+                  onChange={(event) => setRespectReducedMotion(event.target.checked)}
+                />
+                <span>Respect system reduced motion for the mode loader</span>
+              </label>
+              <p className="muted-note">
+                Off by default. The mode loader always plays its animation while this is off. When on, the
+                loader turns off animations and skips the animation delays if the system requests reduced motion.
+                Current system setting: {systemReduced ? 'reduced motion on' : 'reduced motion off'}.
+              </p>
+            </div>
           </Plate>
 
           <Plate title="OPERATOR SESSION" code="ACCESS GATE">
@@ -265,7 +269,11 @@ export default function Settings() {
                   min="1"
                   value={capital}
                   onChange={(event) => setCapital(event.target.value)}
+                  disabled={mode === 'live'}
                 />
+                {mode === 'live' && (
+                  <span className="muted-note">Live capital comes from Angel One RMS. It updates when LIVE mode is armed.</span>
+                )}
               </label>
               <label className="field">
                 <span>MAX TRADES PER DAY</span>
@@ -279,7 +287,7 @@ export default function Settings() {
               </label>
               <div className="field wide">
                 <span className="muted-note">
-                  Capital changes are tracked. The agent sizes every position within the risk engine and never exceeds the per-trade cap.
+                  Risk percentages, the daily trade limit and trading rules are shared across PAPER and LIVE. Capital is separate for each mode and is tracked. The agent sizes every position within the risk engine and never exceeds the per-trade cap.
                 </span>
               </div>
               <label className="field wide">
@@ -314,9 +322,9 @@ export default function Settings() {
           <Plate title="RISK LIMITS" code="ENFORCED">
             <Matrix
               rows={[
-                ['Configured capital', status?.capital?.configured == null ? '—' : `₹${Number(status.capital.configured).toLocaleString('en-IN')}`],
-                ['Per-trade cap', effectiveMoney(limits.max_capital_per_trade)],
-                ['Daily loss cap', effectiveMoney(limits.max_daily_loss)],
+                ['Configured capital', money(status?.capital?.configured > 0 ? status.capital.configured : null)],
+                ['Per-trade cap', money(limits.max_capital_per_trade)],
+                ['Daily loss cap', money(limits.max_daily_loss)],
                 ['Max trades per day', status?.trades?.max ?? '—'],
                 ['Remaining allowance', status?.trades?.remaining ?? '—'],
                 ['Mode', mode.toUpperCase()],

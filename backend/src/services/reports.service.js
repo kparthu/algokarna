@@ -1,6 +1,7 @@
 import { config } from '../config.js';
 import { many, one } from '../db.js';
 import { todayIst } from '../lib/time.js';
+import { normalizeMode } from './modeScope.service.js';
 
 function round(value, digits = 2) {
   if (value == null || !Number.isFinite(Number(value))) return null;
@@ -14,8 +15,9 @@ export function rangeForPeriod(period, now = new Date()) {
   return { start: todayIst(startDate), end, days };
 }
 
-export async function journalRows(mode = 'paper', outcome = null, limit = 500) {
-  const params = [mode];
+export async function journalRows(mode, outcome = null, limit = 500) {
+  const safeMode = normalizeMode(mode, 'journal mode');
+  const params = [safeMode];
   let where = `mode = $1`;
   if (outcome) {
     params.push(outcome);
@@ -28,6 +30,7 @@ export async function journalRows(mode = 'paper', outcome = null, limit = 500) {
   );
   return rows.map((row) => ({
     id: row.id,
+    mode: row.mode,
     ts: row.ts,
     entry_time: row.entry_time,
     exit_time: row.exit_time,
@@ -105,19 +108,21 @@ function componentTotal(row, kind) {
   return Number(fallbacks[kind] ?? 0);
 }
 
-export async function journalStats(mode = 'paper') {
-  const rows = await journalRows(mode, null, 5000);
+export async function journalStats(mode) {
+  const safeMode = normalizeMode(mode, 'journal mode');
+  const rows = await journalRows(safeMode, null, 5000);
   return {
-    mode,
+    mode: safeMode,
     ...performanceMetrics(rows),
     charges_paid: rows.reduce((sum, r) => sum + (r.charges ?? 0), 0),
     trades: rows.length,
   };
 }
 
-export async function reportSummary(period = 'daily', mode = 'paper') {
+export async function reportSummary(period = 'daily', mode) {
+  const safeMode = normalizeMode(mode, 'report mode');
   const range = rangeForPeriod(period);
-  const all = await journalRows(mode, null, 5000);
+  const all = await journalRows(safeMode, null, 5000);
   const inRange = all.filter((row) => {
     const day = new Date(row.exit_time ?? row.ts).toISOString().slice(0, 10);
     return day >= range.start && day <= range.end;
@@ -138,7 +143,7 @@ export async function reportSummary(period = 'daily', mode = 'paper') {
 
   return {
     period,
-    mode,
+    mode: safeMode,
     start: range.start,
     end: range.end,
     data_available: inRange.length > 0,
@@ -168,7 +173,7 @@ export async function reportSummary(period = 'daily', mode = 'paper') {
   };
 }
 
-export async function exportCsv(period = 'daily', mode = 'paper') {
+export async function exportCsv(period = 'daily', mode) {
   const summary = await reportSummary(period, mode);
   const header = ['id', 'ts', 'symbol', 'option_type', 'quantity', 'entry_price', 'high', 'exit_price', 'gross_pnl', 'charges', 'brokerage', 'statutory_charges', 'gst', 'net_pnl', 'outcome', 'entry_reason', 'exit_reason'];
   const escape = (value) => {

@@ -1437,7 +1437,9 @@ ul { padding: 0; list-style: none; }
 
 /* ------------------------------------------------------------------ */
 @media (prefers-reduced-motion: reduce) {
-  *, *::before, *::after {
+  *:not(.mode-loader, .mode-loader *),
+  *:not(.mode-loader, .mode-loader *)::before,
+  *:not(.mode-loader, .mode-loader *)::after {
     animation-duration: 0.01ms !important;
     animation-iteration-count: 1 !important;
     transition-duration: 0.01ms !important;

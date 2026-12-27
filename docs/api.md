@@ -1,6 +1,6 @@
 # API Reference
 
-Base URL: `http://127.0.0.1:8000` (Vite proxies `/api` from port 5170).
+Base URL: `http://127.0.0.1:8787` (Vite proxies `/api` from port 5170).
 All JSON responses are UTF-8. Errors use `{ "detail": "..." }` with an HTTP
 status code (400, 401, 403, 404, 409, 422, 429, 500, 503).
 
@@ -20,8 +20,8 @@ Example:
 
 ```bash
 curl -c cookies.txt -H "Content-Type: application/json" \
-  -d '{"code":"16122026"}' http://127.0.0.1:8000/api/auth/login
-curl -b cookies.txt http://127.0.0.1:8000/api/auth/session
+  -d '{"code":"16122026"}' http://127.0.0.1:8787/api/auth/login
+curl -b cookies.txt http://127.0.0.1:8787/api/auth/session
 ```
 
 The API applies login throttling and a 12-hour session by default.
@@ -147,7 +147,7 @@ The API applies login throttling and a 12-hour session by default.
 
 ## WebSocket
 
-Connect to `ws://127.0.0.1:8000/api/ws/live` (or through the Vite proxy at
+Connect to `ws://127.0.0.1:8787/api/ws/live` (or through the Vite proxy at
 `ws://127.0.0.1:5170/api/ws/live`) with the `karna_session` cookie. The server
 sends the same object as `GET /api/agent/status` immediately and every 2.5 s.
 Unauthenticated upgrades receive 401 and are closed.
@@ -156,8 +156,8 @@ Unauthenticated upgrades receive 401 and are closed.
 
 ```bash
 CSRF=$(curl -s -c cookies.txt -H "Content-Type: application/json" \
-  -d '{"code":"16122026"}' http://127.0.0.1:8000/api/auth/login \
+  -d '{"code":"16122026"}' http://127.0.0.1:8787/api/auth/login \
   | node -e "let s='';process.stdin.on('data',d=>s+=d).on('end',()=>console.log(JSON.parse(s).csrf_token))")
 curl -b cookies.txt -H "X-CSRF-Token: $CSRF" -H "Content-Type: application/json" \
-  -d '{"capital":6500}' http://127.0.0.1:8000/api/risk/limits
+  -d '{"capital":6500}' http://127.0.0.1:8787/api/risk/limits
 ```

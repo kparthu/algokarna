@@ -1,5 +1,7 @@
 const STATUS_ICON = { PASS: '✓', WARNING: '!', FAIL: '×' }
 
+const SECTION_ORDER = ['finalDecision', 'marketData', 'optionSelection', 'riskExecution', 'strategy']
+
 function rawState(value) {
   const status = String(value ?? '').trim().toUpperCase().replaceAll('_', ' ')
   if (!status) return 'WARNING'
@@ -153,7 +155,6 @@ export default function TradeReadinessChecklist({ readiness, readinessError, age
   const selectedCandidate = selected
     ? optionSelection[selectedSide]?.candidates?.find((item) => item.instrument_token === selected.instrument_token)
     : null
-  const affordability = row('Affordability')
   const risk = row('Risk control')
   const trades = agentStatus?.trades ?? {}
   const pendingReadiness = readiness?.overall_status === 'PENDING'
@@ -372,10 +373,35 @@ export default function TradeReadinessChecklist({ readiness, readinessError, age
     { label: 'Read error', value: readinessError?.message },
   ]
 
-  return (
-    <aside className="trade-readiness-rail" aria-label="Live trade readiness checklist">
-      <div className="trc-scroll">
-        <Section title="MARKET DATA" status={marketSectionStatus} diagnostics={marketDiagnostics}>
+  const sections = {
+    finalDecision: {
+      title: 'FINAL DECISION',
+      status: decision.status,
+      diagnostics: finalDiagnostics,
+      content: (
+        <>
+          <CheckRow label="Decision" status={decision.status} value={decision.label} />
+          {blockerReasons.map((reason) => (
+            <div className="trc-blocker" key={reason}>
+              <StatusMark status={decision.status === 'WARNING' ? 'WARNING' : 'FAIL'} />
+              <span>{reason}</span>
+            </div>
+          ))}
+          {!blockerReasons.length && decision.status === 'PASS' && (
+            <div className="trc-blocker trc-blocker--clear">
+              <StatusMark status="PASS" />
+              <span>Backend permits execution.</span>
+            </div>
+          )}
+        </>
+      ),
+    },
+    marketData: {
+      title: 'MARKET DATA',
+      status: marketSectionStatus,
+      diagnostics: marketDiagnostics,
+      content: (
+        <>
           <CheckRow
             label="Feed/NIFTY"
             status={marketFeedResult}
@@ -401,22 +427,15 @@ export default function TradeReadinessChecklist({ readiness, readinessError, age
               title={snapshotAt ? `Scanner snapshot at ${new Date(snapshotAt).toLocaleTimeString('en-GB', { hour12: false })} IST` : undefined}
             />
           )}
-        </Section>
-
-        <Section title="STRATEGY" status={strategySectionStatus} diagnostics={strategyDiagnostics}>
-          <CheckRow
-            label="Signals"
-            status={signalStatus}
-            value={`${signalQuorum.agreeing ?? 0}/${signalQuorum.required ?? 2}`}
-          />
-          <CheckRow
-            label="Direction"
-            status={directionSummaryStatus}
-            value={familySummary}
-          />
-        </Section>
-
-        <Section title="OPTION SELECTION" status={optionSectionStatus} diagnostics={selectionDiagnostics}>
+        </>
+      ),
+    },
+    optionSelection: {
+      title: 'OPTION SELECTION',
+      status: optionSectionStatus,
+      diagnostics: selectionDiagnostics,
+      content: (
+        <>
           <CheckRow label="Selected" status={selectionStatus} value={selectedValue} />
           <CheckRow label="Extension" status={extensionStatus} value={extensionValue} title={extensionTitle} />
           <CheckRow
@@ -425,9 +444,15 @@ export default function TradeReadinessChecklist({ readiness, readinessError, age
             value={`${availableCount}/${technicalCount}`}
             title={`${availableCount} affordable · ${technicalCount}/${scannedCount || '—'} technically eligible`}
           />
-        </Section>
-
-        <Section title="RISK & EXECUTION" status={riskSectionStatus} diagnostics={riskDiagnostics}>
+        </>
+      ),
+    },
+    riskExecution: {
+      title: 'RISK & EXECUTION',
+      status: riskSectionStatus,
+      diagnostics: riskDiagnostics,
+      content: (
+        <>
           <CheckRow
             label="Risk/day"
             status={pendingReadiness ? 'WARNING' : sectionStatus(riskResult, tradeLimitStatus)}
@@ -478,23 +503,41 @@ export default function TradeReadinessChecklist({ readiness, readinessError, age
             status={modeResult}
             value={`${String(paperMode ?? 'UNKNOWN').toUpperCase()} / ${liveArmed ? 'ARMED' : 'DISARMED'}`}
           />
-        </Section>
+        </>
+      ),
+    },
+    strategy: {
+      title: 'STRATEGY',
+      status: strategySectionStatus,
+      diagnostics: strategyDiagnostics,
+      content: (
+        <>
+          <CheckRow
+            label="Signals"
+            status={signalStatus}
+            value={`${signalQuorum.agreeing ?? 0}/${signalQuorum.required ?? 2}`}
+          />
+          <CheckRow
+            label="Direction"
+            status={directionSummaryStatus}
+            value={familySummary}
+          />
+        </>
+      ),
+    },
+  }
 
-        <Section title="FINAL DECISION" status={decision.status} diagnostics={finalDiagnostics}>
-          <CheckRow label="Decision" status={decision.status} value={decision.label} />
-          {blockerReasons.map((reason) => (
-            <div className="trc-blocker" key={reason}>
-              <StatusMark status={decision.status === 'WARNING' ? 'WARNING' : 'FAIL'} />
-              <span>{reason}</span>
-            </div>
-          ))}
-          {!blockerReasons.length && decision.status === 'PASS' && (
-            <div className="trc-blocker trc-blocker--clear">
-              <StatusMark status="PASS" />
-              <span>Backend permits execution.</span>
-            </div>
-          )}
-        </Section>
+  return (
+    <aside className="trade-readiness-rail" aria-label="Live trade readiness checklist">
+      <div className="trc-scroll">
+        {SECTION_ORDER.map((key) => {
+          const section = sections[key]
+          return (
+            <Section key={key} title={section.title} status={section.status} diagnostics={section.diagnostics}>
+              {section.content}
+            </Section>
+          )
+        })}
       </div>
     </aside>
   )

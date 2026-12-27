@@ -1,8 +1,10 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { useSearchParams } from 'react-router-dom'
 import { GhostButton, PageHead, Plate, Readout, StatusTag } from '../ui'
 import { api } from '../api'
 import { errorText } from '../errors'
+import { useCommandData } from '../data'
+import { isCurrentModeResponse } from '../modeScope'
 
 const number = new Intl.NumberFormat('en-IN', { maximumFractionDigits: 2 })
 const PERIODS = ['daily', 'weekly', 'monthly']
@@ -91,37 +93,67 @@ function TradeDetails({ rows }) {
 }
 
 export default function Reports() {
+  const { summary } = useCommandData()
+  const activeMode = summary?.mode?.toLowerCase() === 'live'
+    ? 'live'
+    : summary?.mode?.toLowerCase() === 'paper' ? 'paper' : null
+  const mode = activeMode ?? 'paper'
   const [period, setPeriod] = useState('daily')
-  const [mode, setMode] = useState('paper')
   const [report, setReport] = useState(null)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState(null)
+  const requestRef = useRef(0)
+  const modeRef = useRef(activeMode)
+  modeRef.current = activeMode
   const [searchParams] = useSearchParams()
   const requested = searchParams.get('view')
   const view = VIEWS.includes(requested) ? requested : 'performance-summary'
 
   const load = useCallback(async () => {
+    if (!activeMode) return
+    const requestId = ++requestRef.current
+    // Clear the previous mode's report before the new mode request starts.
+    setReport(null)
+    setError(null)
     setLoading(true)
     try {
-      setReport(await api.reportSummary(period, mode))
+      const data = await api.reportSummary(period, activeMode)
+      if (requestId !== requestRef.current || modeRef.current !== activeMode) return
+      if (!isCurrentModeResponse({
+        activeMode,
+        requestedMode: activeMode,
+        payloadMode: data?.mode,
+        requestId,
+        latestRequestId: requestRef.current,
+      })) return
+      setReport(data)
       setError(null)
     } catch (cause) {
+      if (requestId !== requestRef.current || modeRef.current !== activeMode) return
       setError(errorText(cause, 'Report could not be generated.'))
     } finally {
-      setLoading(false)
+      if (requestId === requestRef.current) setLoading(false)
     }
-  }, [period, mode])
+  }, [period, activeMode])
 
   useEffect(() => {
+    setReport(null)
+    setError(null)
+    if (!activeMode) {
+      setLoading(false)
+      return undefined
+    }
     load()
-  }, [load])
+    return () => { requestRef.current += 1 }
+  }, [load, activeMode])
 
-  const totals = report?.totals
-  const curve = report?.equity_curve ?? []
+  const current = report && report.mode === mode ? report : null
+  const totals = current?.totals
+  const curve = current?.equity_curve ?? []
   const maxAbs = Math.max(1, ...curve.map((point) => Math.abs(point.cumulative_net_pnl)))
-  const strategies = report?.strategies ?? []
-  const liveStrategies = report?.live_strategies ?? []
-  const journal = report?.journal ?? []
+  const strategies = current?.strategies ?? []
+  const liveStrategies = current?.live_strategies ?? []
+  const journal = current?.journal ?? []
   const drawdowns = strategies.filter((row) => row.max_drawdown != null)
   const worstDrawdown = drawdowns.reduce((worst, row) => Math.max(worst, row.max_drawdown), 0)
   const averageDrawdown = drawdowns.length
@@ -133,16 +165,17 @@ export default function Reports() {
       <PageHead
         eyebrow="REPORTS · RP-14"
         title="PERFORMANCE REPORTS"
-        sub="Aggregated from stored daily performance, the trade journal and the latest strategy results. Nothing is estimated."
+        sub={`${mode.toUpperCase()} records only. Aggregated from stored daily performance and the trade journal for the active trading mode. Nothing is estimated.`}
         actions={
           <>
             <StatusTag status={mode === 'paper' ? 'pending' : 'offline'} text={mode === 'paper' ? 'SIMULATED' : 'LIVE'} />
-            <GhostButton href={api.reportCsvUrl(period, mode)}>EXPORT CSV</GhostButton>
-            <GhostButton onClick={load}>{loading ? 'BUILDING' : 'REFRESH'}</GhostButton>
+            {activeMode && <GhostButton href={api.reportCsvUrl(period, activeMode)}>EXPORT CSV</GhostButton>}
+            <GhostButton onClick={load} disabled={!activeMode || loading}>{loading ? 'BUILDING' : 'REFRESH'}</GhostButton>
           </>
         }
       />
 
+      {!activeMode && <p className="notice">Waiting for the active trading mode…</p>}
       {error && <p className="inline-alert">{error}</p>}
 
       {(view === 'performance-summary' || view === 'daily-reports') && (
@@ -154,12 +187,7 @@ export default function Reports() {
                   {item.toUpperCase()}{period === item ? ' ✓' : ''}
                 </GhostButton>
               ))}
-              <span className="muted-note">mode:</span>
-              {['paper', 'live'].map((item) => (
-                <GhostButton key={item} onClick={() => setMode(item)}>
-                  {item.toUpperCase()}{mode === item ? ' ✓' : ''}
-                </GhostButton>
-              ))}
+              <span className="muted-note">mode: {mode.toUpperCase()} · ACTIVE MODE ONLY</span>
             </div>
           </Plate>
 
@@ -186,9 +214,9 @@ export default function Reports() {
                   value={totals?.avg_net_per_trade == null ? '—' : number.format(totals.avg_net_per_trade)}
                 />
               </div>
-              {!report?.data_available && (
+              {current && !current.data_available && (
                 <p className="notice">
-                  {report?.note ?? 'No stored performance for this range yet.'}
+                  {current.note ?? 'No stored performance for this range yet.'}
                 </p>
               )}
             </Plate>
@@ -237,9 +265,9 @@ export default function Reports() {
 
       {view === 'strategy-performance' && (
         <div className="tab-panel">
-          <Plate title="STRATEGY RESULTS" code="LIVE TRADES">
+          <Plate title="STRATEGY RESULTS" code={`${mode.toUpperCase()} TRADES`}>
             {liveStrategies.length === 0 ? (
-              <p className="plate-note">No live trades are linked to a strategy yet. Strategies only appear here once an ensemble decision executes a trade.</p>
+              <p className="plate-note">No {mode} trades are linked to a strategy yet. Strategies only appear here once an ensemble decision executes a trade.</p>
             ) : (
               <div className="data-table">
                 <div className="data-row data-head" style={{ gridTemplateColumns: '1.6fr .8fr .6fr .7fr .9fr .6fr' }}>
@@ -265,7 +293,7 @@ export default function Reports() {
               </div>
             )}
             <p className="plate-note" style={{ marginTop: 10 }}>
-              This view shows only live paper/live trades linked to a strategy (no backtest results).
+              This view shows only {mode.toUpperCase()} trades linked to a strategy (no backtest results).
               A strategy appears here only after one of its decisions executes a trade.
             </p>
           </Plate>

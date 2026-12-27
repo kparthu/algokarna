@@ -63,8 +63,8 @@ export async function collectSamples() {
     `SELECT j.*, p.option_type, p.opened_at, p.stop_loss, p.target, p.trail_activation, p.lot_size, p.expiry, p.strike,
             d.confidence, d.data_quality, d.max_risk
        FROM trade_journal j
-       JOIN positions p ON p.id = j.position_id
-       LEFT JOIN trade_decisions d ON d.id = j.decision_id
+       JOIN positions p ON p.id = j.position_id AND p.mode = 'paper'
+       LEFT JOIN trade_decisions d ON d.id = j.decision_id AND d.mode = 'paper'
       WHERE j.mode = 'paper' AND p.status = 'CLOSED' AND j.features IS NOT NULL
       ORDER BY j.exit_time ASC NULLS LAST, j.ts ASC`,
   );
