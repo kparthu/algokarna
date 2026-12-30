@@ -17,28 +17,48 @@ attachWebSocketServer(server);
 
 server.listen(config.apiPort, config.apiHost, async () => {
   console.log(`[karna] API listening on http://${config.apiHost}:${config.apiPort}`);
+  let dbReady = false;
   try {
     const db = await ping();
+    dbReady = true;
     console.log(`[karna] PostgreSQL connected (${db.latencyMs}ms)`);
   } catch (error) {
     console.error('[karna] PostgreSQL is not reachable:', error.message);
   }
-  const startupMode = await applyStartupMode();
-  if (startupMode?.ok && startupMode.mode === 'live') {
-    console.log('[karna] startup mode LIVE is armed from KARNA_START_IN_LIVE=true');
-  } else if (startupMode?.ok && startupMode.mode === 'paper') {
-    console.log('[karna] startup mode PAPER from KARNA_START_IN_LIVE=false');
-  } else if (startupMode) {
-    console.error(`[karna] startup mode failed; current mode is ${String(startupMode.mode).toUpperCase()}: ${startupMode.error}`);
+
+  let startupMode = null;
+  let strategyReady = false;
+  if (dbReady) {
+    try {
+      startupMode = await applyStartupMode();
+      if (startupMode?.ok && startupMode.mode === 'live') {
+        console.log('[karna] startup mode LIVE is armed from KARNA_START_IN_LIVE=true');
+      } else if (startupMode?.ok && startupMode.mode === 'paper') {
+        console.log('[karna] startup mode PAPER from KARNA_START_IN_LIVE=false');
+      } else if (startupMode) {
+        console.error(`[karna] startup mode failed; current mode is ${String(startupMode.mode).toUpperCase()}: ${startupMode.error}`);
+      }
+    } catch (error) {
+      startupMode = { ok: false, mode: null, error: error.message };
+      console.error('[karna] startup mode check failed:', error.message);
+    }
+    try {
+      const strategyState = await ensureStrategyState();
+      strategyReady = true;
+      console.log(`[karna] strategy state ready (active_version_id=${strategyState.active_version_id}, paper_version_id=${strategyState.paper_version_id ?? 'none'})`);
+    } catch (error) {
+      console.error('[karna] strategy state bootstrap failed:', error.message);
+    }
   }
-  try {
-    const strategyState = await ensureStrategyState();
-    console.log(`[karna] strategy state ready (active_version_id=${strategyState.active_version_id}, paper_version_id=${strategyState.paper_version_id ?? 'none'})`);
-  } catch (error) {
-    console.error('[karna] strategy state bootstrap failed:', error.message);
+
+  // Never run schedulers on a failed or half-initialised database. The API
+  // stays up so /api/ready and the UI can report the problem.
+  if (dbReady && startupMode?.ok && strategyReady) {
+    startSchedulers();
+    void logEvent('info', 'system', `K.A.R.N.A. clean-room backend started (${config.environment}).`).catch(() => {});
+  } else {
+    console.error('[karna] schedulers not started: database, startup mode or strategy state is not ready.');
   }
-  startSchedulers();
-  void logEvent('info', 'system', `K.A.R.N.A. clean-room backend started (${config.environment}).`);
 });
 
 let shuttingDown = false;

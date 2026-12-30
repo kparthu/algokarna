@@ -1,9 +1,9 @@
-
 # PostgreSQL database files
 .pgdata/
 
 # Database backups and recovery files
 .database-backups/
+dbBackup/
 *.sql
 
 # PostgreSQL temporary files
@@ -11,7 +11,7 @@
 *.pid
 
 # Environment files
-
+.env
 .env.*
 !.env.example
 

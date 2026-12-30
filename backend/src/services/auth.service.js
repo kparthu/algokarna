@@ -8,6 +8,9 @@ import { isMaintenanceLocked } from './maintenance.service.js';
 
 // In-memory login throttle (per source IP).
 const attempts = new Map();
+// Throttle session last_seen_at writes; every request would otherwise write.
+const lastSeenWrites = new Map();
+const LAST_SEEN_WRITE_INTERVAL_MS = 5 * 60_000;
 
 export function dailyCode(date = new Date()) {
   const p = istParts(date);
@@ -127,8 +130,16 @@ export async function resolveSession(req) {
     [sha256(token)],
   );
   if (!row) return null;
-  if (!isMaintenanceLocked()) {
-    await query(`UPDATE sessions SET last_seen_at = now() WHERE id = $1`, [row.id]);
+  const now = Date.now();
+  const previous = lastSeenWrites.get(row.id) || 0;
+  if (!isMaintenanceLocked() && now - previous >= LAST_SEEN_WRITE_INTERVAL_MS) {
+    lastSeenWrites.set(row.id, now);
+    if (lastSeenWrites.size > 5000) {
+      for (const [id, at] of lastSeenWrites) {
+        if (now - at > LAST_SEEN_WRITE_INTERVAL_MS) lastSeenWrites.delete(id);
+      }
+    }
+    await query(`UPDATE sessions SET last_seen_at = now() WHERE id = $1`, [row.id]).catch(() => {});
   }
   return row;
 }

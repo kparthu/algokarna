@@ -1,38 +1,47 @@
-# Daily K.A.R.N.A. database backup with one-day retention.
+# Daily K.A.R.N.A. database backup (PostgreSQL 18 native full/incremental + WAL).
+# Wraps scripts/backup/karna-backup.mjs. Existing .database-backups dumps are
+# left untouched; retention is managed inside the backup repository.
 # Run: powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts\backup-db.ps1
+param(
+    [string]$Repo = $env:KARNA_BACKUP_REPO,
+    [int]$Retries = 3,
+    [switch]$VerifyDeep,
+    [switch]$SkipMonitor
+)
 
 $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
-$backupDir = Join-Path $root ".database-backups"
-New-Item -ItemType Directory -Force -Path $backupDir | Out-Null
+if ([string]::IsNullOrWhiteSpace($Repo)) { $Repo = "E:\KarnaBackups\karna-pg" }
+$cli = Join-Path $root "scripts\backup\karna-backup.mjs"
+$node = (Get-Command node -ErrorAction SilentlyContinue).Source
+if (-not $node) { throw "Node.js 20+ is required for the K.A.R.N.A. backup CLI." }
 
-$envFile = Join-Path $root "backend\.env"
-if (-not (Test-Path $envFile)) { throw "backend\.env not found" }
-$line = (Get-Content $envFile | Where-Object { $_ -match '^\s*KARNA_DATABASE_URL\s*=' } | Select-Object -First 1)
-if (-not $line) { throw "KARNA_DATABASE_URL not found in backend\.env" }
-$urlText = ($line -split '=', 2)[1].Trim().Trim('"').Trim("'")
-$uri = [System.Uri]$urlText
-$userInfo = $uri.UserInfo.Split(':', 2)
-$dbUser = $userInfo[0]
-$dbPassword = if ($userInfo.Count -gt 1) { $userInfo[1] } else { "" }
-$dbHost = $uri.Host
-$dbPort = if ($uri.Port -gt 0) { $uri.Port } else { 5432 }
-$dbName = $uri.AbsolutePath.TrimStart('/')
+New-Item -ItemType Directory -Force -Path $Repo | Out-Null
+$logDir = Join-Path $Repo "logs"
+New-Item -ItemType Directory -Force -Path $logDir | Out-Null
+$logFile = Join-Path $logDir ("daily-{0}.log" -f (Get-Date -Format "yyyyMMdd"))
 
-$pgDump = "C:\Program Files\PostgreSQL\18\bin\pg_dump.exe"
-if (-not (Test-Path $pgDump)) { throw "pg_dump.exe not found at $pgDump" }
+function Invoke-BackupStep([string]$Label, [string[]]$Arguments) {
+    Write-Host "[backup-db] $Label"
+    & $node $cli @Arguments 2>&1 | ForEach-Object {
+        $line = [string]$_
+        Write-Host $line
+        Add-Content -LiteralPath $logFile -Value $line
+    }
+    return $LASTEXITCODE
+}
 
-$timestamp = Get-Date -Format "yyyyMMdd-HHmmss"
-$backupFile = Join-Path $backupDir "karna-$timestamp.dump"
+$code = Invoke-BackupStep "backup (auto full/incremental)" @("backup", "--repo", $Repo, "--type", "auto", "--retries", "$Retries")
+if ($code -ne 0) { throw "Backup failed with exit code $code. See $logFile" }
 
-$env:PGPASSWORD = $dbPassword
-& $pgDump -h $dbHost -p $dbPort -U $dbUser -Fc -f $backupFile $dbName
-if ($LASTEXITCODE -ne 0) { throw "pg_dump failed with exit code $LASTEXITCODE" }
+$verifyArgs = @("verify", "--repo", $Repo)
+if ($VerifyDeep) { $verifyArgs += "--deep" }
+$code = Invoke-BackupStep "verify repository" $verifyArgs
+if ($code -ne 0) { throw "Backup verification failed with exit code $code. See $logFile" }
 
-# Keep only the newest backup file.
-Get-ChildItem -Path $backupDir -Filter "karna-*.dump" -File |
-    Sort-Object LastWriteTime -Descending |
-    Select-Object -Skip 1 |
-    Remove-Item -Force
+if (-not $SkipMonitor) {
+    $code = Invoke-BackupStep "monitor" @("monitor", "--repo", $Repo)
+    if ($code -ne 0) { throw "Backup monitor reported issues (exit code $code). See $logFile" }
+}
 
-Write-Host "Backup created: $backupFile"
+Write-Host "[backup-db] completed successfully. Log: $logFile"
