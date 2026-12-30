@@ -5,6 +5,7 @@ import { query } from '../../db.js';
 import { bucketStart } from '../../lib/time.js';
 import { validateTick, validateCandle, classifyQuote } from './freshness.service.js';
 import { logEvent } from '../audit.service.js';
+import { isMaintenanceLocked, beginGuardedTask } from '../maintenance.service.js';
 
 // In-memory live state. Rebuilt from live feed after restart; persisted in DB too.
 const latestQuotes = new Map(); // token -> normalized quote
@@ -105,31 +106,54 @@ export function injectQuote(raw) {
   return { accepted: true, tick };
 }
 
+function scheduleFlushRetry() {
+  if (flushTimer) return;
+  flushTimer = setTimeout(() => {
+    flushTimer = null;
+    void flushTickQueue();
+  }, 1000);
+  flushTimer.unref?.();
+}
+
 export async function flushTickQueue() {
   if (!tickQueue.length) return 0;
-  const batch = tickQueue.splice(0, 500);
-  const cols = batch.length;
-  const placeholders = [];
-  const finalParams = [];
-  for (let i = 0; i < cols; i += 1) {
-    const t = batch[i];
-    const b = i * 16;
-    placeholders.push(`(${Array.from({ length: 16 }, (_, k) => `$${b + k + 1}`).join(',')})`);
-    finalParams.push(
-      t.instrumentToken, t.symbol, t.exchange, t.expiry, t.strike, t.optionType, t.ltp, t.bid, t.ask,
-      t.volume, t.openInterest, t.exchangeTimestamp, t.receivedTimestamp, t.source, t.qualityStatus, JSON.stringify(t.raw),
-    );
+  if (isMaintenanceLocked()) {
+    // Keep the queue intact and retry after the restore finishes.
+    scheduleFlushRetry();
+    return 0;
   }
+  const done = beginGuardedTask();
   try {
-    await query(
-      `INSERT INTO ticks (instrument_token, symbol, exchange, expiry, strike, option_type, ltp, bid, ask, volume, open_interest, exchange_timestamp, received_timestamp, source, quality_status, raw)
-       VALUES ${placeholders.join(',')}`,
-      finalParams,
-    );
-  } catch (error) {
-    console.error('[ticks] batch insert failed:', error.message);
+    if (isMaintenanceLocked()) {
+      scheduleFlushRetry();
+      return 0;
+    }
+    const batch = tickQueue.splice(0, 500);
+    const cols = batch.length;
+    const placeholders = [];
+    const finalParams = [];
+    for (let i = 0; i < cols; i += 1) {
+      const t = batch[i];
+      const b = i * 16;
+      placeholders.push(`(${Array.from({ length: 16 }, (_, k) => `$${b + k + 1}`).join(',')})`);
+      finalParams.push(
+        t.instrumentToken, t.symbol, t.exchange, t.expiry, t.strike, t.optionType, t.ltp, t.bid, t.ask,
+        t.volume, t.openInterest, t.exchangeTimestamp, t.receivedTimestamp, t.source, t.qualityStatus, JSON.stringify(t.raw),
+      );
+    }
+    try {
+      await query(
+        `INSERT INTO ticks (instrument_token, symbol, exchange, expiry, strike, option_type, ltp, bid, ask, volume, open_interest, exchange_timestamp, received_timestamp, source, quality_status, raw)
+         VALUES ${placeholders.join(',')}`,
+        finalParams,
+      );
+    } catch (error) {
+      console.error('[ticks] batch insert failed:', error.message);
+    }
+    return batch.length;
+  } finally {
+    done();
   }
-  return batch.length;
 }
 
 function updateBuilder(tick) {
@@ -200,53 +224,60 @@ export function isBuilderComplete(builder) {
 
 export async function finalizeBuilder(builder) {
   if (!builder) return false;
-  const complete = isBuilderComplete(builder);
-  const candle = {
-    instrumentToken: builder.instrumentToken,
-    interval: builder.interval,
-    ts: builder.ts,
-    open: builder.open,
-    high: builder.high,
-    low: builder.low,
-    close: builder.close,
-    volume: builder.volume,
-    openInterest: builder.openInterest,
-  };
-  const validation = validateCandle(candle);
-  if (!validation.valid) {
-    await logEvent('warn', 'candles', 'Rejected invalid live candle.', { candle, reason: validation.reason });
-    return false;
+  if (isMaintenanceLocked()) return false;
+  const done = beginGuardedTask();
+  try {
+    if (isMaintenanceLocked()) return false;
+    const complete = isBuilderComplete(builder);
+    const candle = {
+      instrumentToken: builder.instrumentToken,
+      interval: builder.interval,
+      ts: builder.ts,
+      open: builder.open,
+      high: builder.high,
+      low: builder.low,
+      close: builder.close,
+      volume: builder.volume,
+      openInterest: builder.openInterest,
+    };
+    const validation = validateCandle(candle);
+    if (!validation.valid) {
+      await logEvent('warn', 'candles', 'Rejected invalid live candle.', { candle, reason: validation.reason });
+      return false;
+    }
+    if (complete) {
+      await query(
+        `INSERT INTO candles (instrument_token, interval, ts, open, high, low, close, volume, open_interest, source, is_complete, quality_status)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,'live_ticks',true,'VALID')
+         ON CONFLICT (instrument_token, interval, ts) DO UPDATE SET
+           high = GREATEST(candles.high, EXCLUDED.high),
+           low = LEAST(candles.low, EXCLUDED.low),
+           close = EXCLUDED.close,
+           volume = GREATEST(candles.volume, EXCLUDED.volume),
+           open_interest = COALESCE(EXCLUDED.open_interest, candles.open_interest),
+           quality_status = 'VALID'
+         WHERE candles.source = 'live_ticks' AND candles.is_complete = false`,
+        [
+          candle.instrumentToken, candle.interval, candle.ts.toISOString(), candle.open, candle.high,
+          candle.low, candle.close, candle.volume, candle.openInterest,
+        ],
+      ).catch(() => {});
+    } else {
+      // Keep partial candles for audit, but never as completed input data.
+      await query(
+        `INSERT INTO candles (instrument_token, interval, ts, open, high, low, close, volume, open_interest, source, is_complete, quality_status)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,'live_ticks',false,'INCOMPLETE')
+         ON CONFLICT (instrument_token, interval, ts) DO NOTHING`,
+        [
+          candle.instrumentToken, candle.interval, candle.ts.toISOString(), candle.open, candle.high,
+          candle.low, candle.close, candle.volume, candle.openInterest,
+        ],
+      ).catch(() => {});
+    }
+    return complete;
+  } finally {
+    done();
   }
-  if (complete) {
-    await query(
-      `INSERT INTO candles (instrument_token, interval, ts, open, high, low, close, volume, open_interest, source, is_complete, quality_status)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,'live_ticks',true,'VALID')
-       ON CONFLICT (instrument_token, interval, ts) DO UPDATE SET
-         high = GREATEST(candles.high, EXCLUDED.high),
-         low = LEAST(candles.low, EXCLUDED.low),
-         close = EXCLUDED.close,
-         volume = GREATEST(candles.volume, EXCLUDED.volume),
-         open_interest = COALESCE(EXCLUDED.open_interest, candles.open_interest),
-         quality_status = 'VALID'
-       WHERE candles.source = 'live_ticks' AND candles.is_complete = false`,
-      [
-        candle.instrumentToken, candle.interval, candle.ts.toISOString(), candle.open, candle.high,
-        candle.low, candle.close, candle.volume, candle.openInterest,
-      ],
-    ).catch(() => {});
-  } else {
-    // Keep partial candles for audit, but never as completed input data.
-    await query(
-      `INSERT INTO candles (instrument_token, interval, ts, open, high, low, close, volume, open_interest, source, is_complete, quality_status)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,'live_ticks',false,'INCOMPLETE')
-       ON CONFLICT (instrument_token, interval, ts) DO NOTHING`,
-      [
-        candle.instrumentToken, candle.interval, candle.ts.toISOString(), candle.open, candle.high,
-        candle.low, candle.close, candle.volume, candle.openInterest,
-      ],
-    ).catch(() => {});
-  }
-  return complete;
 }
 
 // Roll any bucket whose window has ended even if no new tick arrived yet.

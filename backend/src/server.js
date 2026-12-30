@@ -7,6 +7,7 @@ import { closePool, ping } from './db.js';
 import { logEvent } from './services/audit.service.js';
 import { flushTickQueue } from './services/market/tick.service.js';
 import { applyStartupMode } from './services/execution/execution.service.js';
+import { ensureStrategyState } from './services/strategy/strategyVersion.service.js';
 
 assertSafeConfig();
 
@@ -29,6 +30,12 @@ server.listen(config.apiPort, config.apiHost, async () => {
     console.log('[karna] startup mode PAPER from KARNA_START_IN_LIVE=false');
   } else if (startupMode) {
     console.error(`[karna] startup mode failed; current mode is ${String(startupMode.mode).toUpperCase()}: ${startupMode.error}`);
+  }
+  try {
+    const strategyState = await ensureStrategyState();
+    console.log(`[karna] strategy state ready (active_version_id=${strategyState.active_version_id}, paper_version_id=${strategyState.paper_version_id ?? 'none'})`);
+  } catch (error) {
+    console.error('[karna] strategy state bootstrap failed:', error.message);
   }
   startSchedulers();
   void logEvent('info', 'system', `K.A.R.N.A. clean-room backend started (${config.environment}).`);

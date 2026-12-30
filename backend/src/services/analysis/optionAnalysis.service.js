@@ -128,6 +128,7 @@ export function evaluateAffordability({ contract, quote, capital, charges, maxCa
 export function analyzeOptionContract({
   contract, candles, quote, freshness, niftyDirection = 'neutral', niftyDirectionScore = null,
   now = new Date(), requiredCandles = config.optionCandleLookback, contractQuality, affordability,
+  maxSpreadPct = config.optionMaxSpreadPct,
 }) {
   const blockers = [];
   const candleCount = candles.length;
@@ -172,7 +173,7 @@ export function analyzeOptionContract({
       const mid = (quote.bid + quote.ask) / 2;
       spreadPct = mid > 0 ? ((quote.ask - quote.bid) / mid) * 100 : null;
       if (quote.bid > quote.ask) blockers.push('Bid is above ask (invalid quote).');
-      else if (spreadPct != null && spreadPct > config.optionMaxSpreadPct) blockers.push(`Bid-ask spread is too wide (${spreadPct.toFixed(2)}%; limit ${config.optionMaxSpreadPct}%).`);
+      else if (spreadPct != null && spreadPct > maxSpreadPct) blockers.push(`Bid-ask spread is too wide (${spreadPct.toFixed(2)}%; limit ${maxSpreadPct}%).`);
     } else {
       blockers.push('Bid/ask spread is unavailable from the broker quote.');
     }

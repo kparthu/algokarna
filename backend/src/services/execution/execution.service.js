@@ -190,7 +190,9 @@ export async function getRecentDecisions(limit = 25, mode) {
   );
 }
 
-export async function placePaperEntry({ decision, contract, entryPrice, plan, reason, mode = 'paper', now = new Date() }) {
+import { resolvePositionExitLimits } from '../strategy/strategyVersion.service.js';
+
+export async function placePaperEntry({ decision, contract, entryPrice, plan, reason, mode = 'paper', now = new Date(), strategyVersionId = null, strategyExitConfig = null }) {
   if (mode !== 'paper') throw Object.assign(new Error('Paper entry requires paper mode.'), { status: 422 });
   if (decision?.mode !== 'paper') {
     throw Object.assign(new Error('Decision does not belong to the paper environment.'), { status: 409, code: 'MODE_MISMATCH' });
@@ -236,13 +238,15 @@ export async function placePaperEntry({ decision, contract, entryPrice, plan, re
     const posRes = await client.query(
       `INSERT INTO positions (decision_id, mode, instrument_token, symbol, option_type, expiry, strike, lot_size,
                               quantity, entry_price, current_price, stop_loss, target, trailing_stop, trail_activation,
-                              highest_price, status, charges, entry_reason, opened_at, trailing_mode, initial_stop_loss, entry_charges)
-       VALUES ($1,'paper',$2,$3,$4,$5,$6,$7,$8,$9,$9,$10,$11,NULL,$12,$9,'OPEN',$13,$14,$15,$16,$10,$13) RETURNING *`,
+                              highest_price, status, charges, entry_reason, opened_at, trailing_mode, initial_stop_loss, entry_charges,
+                              strategy_version_id, exit_config)
+       VALUES ($1,'paper',$2,$3,$4,$5,$6,$7,$8,$9,$9,$10,$11,NULL,$12,$9,'OPEN',$13,$14,$15,$16,$10,$13,$17,$18::jsonb) RETURNING *`,
       [
         decision.id, contract.instrument_token, contract.symbol, contract.option_type, contract.expiry,
         contract.strike, plan.lot_size, quantity, entryPrice, plan.stop_loss, plan.target,
         plan.trail_activation, entryCharges.total, reason, now.toISOString(),
         plan.trailing_mode ?? 'fixed_pct',
+        strategyVersionId, strategyExitConfig ? JSON.stringify(strategyExitConfig) : null,
       ],
     );
     const position = posRes.rows[0];
@@ -253,8 +257,8 @@ export async function placePaperEntry({ decision, contract, entryPrice, plan, re
     );
     await client.query(
       `UPDATE trade_decisions SET status = 'executed', entry_price = $1, quantity = $2, lots = $3, stop_loss = $4,
-         target = $5, max_risk = $6, estimated_charges = $7 WHERE id = $8`,
-      [entryPrice, quantity, plan.lots, plan.stop_loss, plan.target, plan.max_risk, plan.estimated_charges, decision.id],
+         target = $5, max_risk = $6, estimated_charges = $7, strategy_version_id = COALESCE(strategy_version_id, $9) WHERE id = $8`,
+      [entryPrice, quantity, plan.lots, plan.stop_loss, plan.target, plan.max_risk, plan.estimated_charges, decision.id, strategyVersionId],
     );
     return { order, position };
   });
@@ -461,6 +465,9 @@ export async function monitorPositions(now = new Date()) {
       await logEvent('warn', 'execution', 'Exit intelligence could not load NIFTY candles.', { error: error.message });
     }
     for (const position of open) {
+      // Existing positions keep the exit configuration recorded at entry. A
+      // later promotion or rollback never rewrites an open position's exits.
+      const positionLimits = resolvePositionExitLimits(position, limits);
       const { quote, freshness } = getLatestQuoteWithFreshness(position.instrument_token, now);
       if (!quote || freshness.status === 'MISSING') continue;
       // Stale quotes never trigger an exit or a stop change.
@@ -488,7 +495,7 @@ export async function monitorPositions(now = new Date()) {
         optionIndicators = null;
       }
       const { stop: trailingStop } = await applyTrailingStop({
-        position, price: decisionPrice, limits, atrValue: optionIndicators?.atr14 ?? null,
+        position, price: decisionPrice, limits: positionLimits, atrValue: optionIndicators?.atr14 ?? null,
       });
       const highest = Math.max(Number(position.highest_price ?? position.entry_price), Number(decisionPrice));
       await query(
@@ -501,7 +508,7 @@ export async function monitorPositions(now = new Date()) {
         highest,
         trailingStop,
         now,
-        limits,
+        limits: positionLimits,
         context: {
           niftyAnalysis,
           optionIndicators,
@@ -528,7 +535,7 @@ export function mapBrokerOrderStatus(status) {
   return 'OPEN';
 }
 
-export async function placeLiveEntry({ decision, contract, quantity, entryPrice, plan }) {
+export async function placeLiveEntry({ decision, contract, quantity, entryPrice, plan, strategyVersionId = null, strategyExitConfig = null }) {
   if (decision?.mode !== 'live') {
     throw Object.assign(new Error('Decision does not belong to the live environment.'), { status: 409, code: 'MODE_MISMATCH' });
   }
@@ -615,12 +622,13 @@ export async function placeLiveEntry({ decision, contract, quantity, entryPrice,
           const pos = await query(
             `INSERT INTO positions (decision_id, mode, instrument_token, symbol, option_type, expiry, strike, lot_size, quantity,
                                     entry_price, current_price, stop_loss, target, trail_activation, trailing_mode, initial_stop_loss,
-                                    highest_price, status, entry_reason)
-             VALUES ($1,'live',$2,$3,$4,$5,$6,$7,$8,$9,$9,$10,$11,$12,$13,$10,$9,'OPEN','Live broker fill verified') RETURNING *`,
+                                    highest_price, status, entry_reason, strategy_version_id, exit_config)
+             VALUES ($1,'live',$2,$3,$4,$5,$6,$7,$8,$9,$9,$10,$11,$12,$13,$10,$9,'OPEN','Live broker fill verified',$14,$15::jsonb) RETURNING *`,
             [decision.id, contract.instrument_token, contract.symbol, contract.option_type, contract.expiry, contract.strike,
-              plan.lot_size, filledQty || quantity, avgPrice, plan.stop_loss, plan.target, plan.trail_activation, plan.trailing_mode ?? 'fixed_pct'],
+              plan.lot_size, filledQty || quantity, avgPrice, plan.stop_loss, plan.target, plan.trail_activation, plan.trailing_mode ?? 'fixed_pct',
+              strategyVersionId, strategyExitConfig ? JSON.stringify(strategyExitConfig) : null],
           );
-          await query(`UPDATE trade_decisions SET status = 'executed', entry_price = $1, quantity = $2 WHERE id = $3`, [avgPrice, filledQty || quantity, decision.id]);
+          await query(`UPDATE trade_decisions SET status = 'executed', entry_price = $1, quantity = $2, strategy_version_id = COALESCE(strategy_version_id, $4) WHERE id = $3`, [avgPrice, filledQty || quantity, decision.id, strategyVersionId]);
           await enqueueLocalNotification({
             level: 'info',
             category: 'entry',

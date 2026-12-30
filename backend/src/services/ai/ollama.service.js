@@ -62,14 +62,14 @@ export async function listModels() {
   }
 }
 
-export async function generate({ prompt, system, model = null }) {
+export async function generate({ prompt, system, model = null, timeoutMs = 60_000, options = null, format = null }) {
   const info = await listModels();
   if (!info.reachable || !info.resolved) {
     const error = new Error(info.error || 'Local Ollama model is unavailable.');
     error.status = 503;
     throw error;
   }
-  const t = timeout(60_000);
+  const t = timeout(timeoutMs);
   try {
     const response = await fetch(`${config.ollamaUrl}/api/generate`, {
       method: 'POST',
@@ -80,7 +80,8 @@ export async function generate({ prompt, system, model = null }) {
         prompt,
         system: system || 'You explain deterministic trading-engine output. Never invent prices, indicators, orders or broker responses. Use only the supplied data.',
         stream: false,
-        options: { temperature: 0.2 },
+        ...(format ? { format } : {}),
+        options: { temperature: 0.2, ...(options || {}) },
       }),
     });
     if (!response.ok) throw new Error(`Ollama HTTP ${response.status}`);

@@ -5,10 +5,11 @@ import { api } from '../api'
 import { errorText } from '../errors'
 import { useCommandData } from '../data'
 import { isCurrentModeResponse } from '../modeScope'
+import PostMarket from './PostMarket'
 
 const number = new Intl.NumberFormat('en-IN', { maximumFractionDigits: 2 })
 const PERIODS = ['daily', 'weekly', 'monthly']
-const VIEWS = ['performance-summary', 'daily-reports', 'trade-history', 'strategy-performance', 'risk-drawdown']
+const VIEWS = ['performance-summary', 'daily-reports', 'trade-history', 'strategy-performance', 'risk-drawdown', 'post-market']
 const TRADE_COLUMNS = '1.6fr .4fr .6fr .65fr .6fr .75fr .65fr .75fr'
 
 function moment(value) {
@@ -177,6 +178,8 @@ export default function Reports() {
 
       {!activeMode && <p className="notice">Waiting for the active trading mode…</p>}
       {error && <p className="inline-alert">{error}</p>}
+
+      {view === 'post-market' && <PostMarket mode={activeMode} />}
 
       {(view === 'performance-summary' || view === 'daily-reports') && (
         <div className="tab-panel">

@@ -74,18 +74,19 @@ export default function ContextNav({ openIndex }) {
   const active = resolveView(pathname, search)
 
   useEffect(() => {
-    if (menu && active) rememberView(pathname, active)
+    if (menu && active && !menu.items.some((item) => item.path)) rememberView(pathname, active)
   }, [pathname, active, menu])
 
   return (
     <nav className="context-nav" aria-label={menu ? `${menu.title} sections` : 'Page sections'}>
       {menu?.items.map((item, index) => {
-        const isActive = item.key === active
+        const target = item.path || `${pathname}?view=${item.key}`
+        const isActive = item.path ? pathname === item.path : item.key === active
         const labelWords = item.label.trim().split(/\s+/)
         return (
           <Link
             key={item.key}
-            to={`${pathname}?view=${item.key}`}
+            to={target}
             className={`context-btn ${isActive ? 'active' : ''}`}
             aria-current={isActive ? 'page' : undefined}
             title={item.label}

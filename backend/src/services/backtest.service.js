@@ -4,6 +4,12 @@ import { estimateOptionCharges } from '../lib/charges.js';
 import { audit } from './audit.service.js';
 import { computeTrailingStop, trailingTestConfigs } from './trailingStop.service.js';
 import { computeRiskLimits } from './risk.service.js';
+import {
+  premiumMomentumConditionsFromIndicators,
+  STRATEGY_ID as OPTION_PREMIUM_MOMENTUM_ID,
+  STRATEGY_NAME as OPTION_PREMIUM_MOMENTUM_NAME,
+  STRATEGY_NUMERIC_ID as OPTION_PREMIUM_MOMENTUM_NUMERIC_ID,
+} from './strategy/optionPremiumMomentum.service.js';
 
 const INTERVAL_MAP = {
   '1m': 'ONE_MINUTE', '5m': 'FIVE_MINUTE', '15m': 'FIFTEEN_MINUTE',
@@ -62,6 +68,24 @@ export const STRATEGIES = [
     },
     exitOn(indicators) {
       return Boolean(indicators.vwap != null && indicators.last_close < indicators.vwap);
+    },
+  },
+  {
+    // Additional strategy. Identical premium rules for CE and PE (both buy an
+    // option whose premium is expected to rise). Must be backtested on option
+    // premium candles; runBacktest rejects it without an option instrument.
+    id: OPTION_PREMIUM_MOMENTUM_NUMERIC_ID,
+    key: OPTION_PREMIUM_MOMENTUM_ID,
+    name: OPTION_PREMIUM_MOMENTUM_NAME,
+    description: 'Long CE or PE when the option premium close is above Supertrend (10,3), VWAP and Bollinger middle (20,2), with MACD (12,26,9) signal above +1. Exit on stop, target or trailing stop.',
+    timeframe: '5m',
+    direction: 'long',
+    conditions: 4,
+    evaluate(indicators) {
+      return premiumMomentumConditionsFromIndicators(indicators).signal;
+    },
+    exitOn() {
+      return false;
     },
   },
 ];
@@ -508,6 +532,11 @@ export async function runBacktest(body, actor = 'operator') {
   const end = body.end ? new Date(`${body.end}T23:59:59.999Z`) : new Date();
 
   const isOptionMode = body.execution_instrument_token != null;
+  if (strategy.key === OPTION_PREMIUM_MOMENTUM_ID && !isOptionMode) {
+    const error = new Error('Option Premium Momentum must be backtested on the selected option contract\'s premium candles. Provide execution_instrument_token.');
+    error.status = 422;
+    throw error;
+  }
   const instrumentToken = isOptionMode ? Number(body.execution_instrument_token) : 99926000;
   const instrument = isOptionMode ? await one(`SELECT * FROM instruments WHERE instrument_token = $1`, [instrumentToken]) : null;
   const lotSize = instrument?.lot_size ? Number(instrument.lot_size) : 1;

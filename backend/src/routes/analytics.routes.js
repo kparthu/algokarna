@@ -13,6 +13,9 @@ import { analyseMarket } from '../services/agent/agent.service.js';
 import { resolveActiveMode } from '../services/modeScope.service.js';
 import { getRecentDecisions } from '../services/execution/execution.service.js';
 import { one } from '../db.js';
+import {
+  runPostMarketAnalysis, getPostMarketReport, listPostMarketReports, getPostMarketStatus,
+} from '../services/analysis/postMarket.service.js';
 
 export const reportsRouter = Router();
 reportsRouter.get('/summary', requireAuth, asyncRoute(async (req, res) => {
@@ -124,6 +127,30 @@ intelligenceRouter.post('/decide', requireAuth, requireCsrf, asyncRoute(async (_
   const mode = await resolveActiveMode();
   const analysis = await analyseMarket();
   res.json({ mode, signal: analysis.signal, explanation: await explainDecision('intelligence') });
+}));
+
+export const postMarketRouter = Router();
+postMarketRouter.get('/reports', requireAuth, asyncRoute(async (req, res) => {
+  const mode = await resolveActiveMode(req.query.mode);
+  res.json({ mode, reports: await listPostMarketReports(mode, 60) });
+}));
+postMarketRouter.get('/reports/:day', requireAuth, asyncRoute(async (req, res) => {
+  const mode = await resolveActiveMode(req.query.mode);
+  res.json({ mode, report: await getPostMarketReport({ day: req.params.day, mode }) });
+}));
+postMarketRouter.get('/status', requireAuth, asyncRoute(async (req, res) => {
+  const mode = await resolveActiveMode(req.query.mode);
+  res.json(await getPostMarketStatus({ day: req.query.day, mode }));
+}));
+postMarketRouter.post('/run', requireAuth, requireCsrf, asyncRoute(async (req, res) => {
+  const mode = await resolveActiveMode(req.body?.mode ?? req.query.mode ?? null);
+  const report = await runPostMarketAnalysis({
+    day: req.body?.day,
+    mode,
+    actor: req.user?.username,
+    trigger: 'manual',
+  });
+  res.json({ ok: true, mode, report });
 }));
 
 export const chatRouter = Router();

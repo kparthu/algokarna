@@ -190,6 +190,25 @@ export function vwap(candles) {
   return out;
 }
 
+// Bollinger Bands: middle band is the simple moving average, bands are +/- multiplier standard deviations.
+export function bollingerBands(values, period = 20, multiplier = 2) {
+  const middle = sma(values, period);
+  const upper = new Array(values.length).fill(null);
+  const lower = new Array(values.length).fill(null);
+  for (let i = period - 1; i < values.length; i += 1) {
+    if (middle[i] == null) continue;
+    let sumSq = 0;
+    for (let j = i - period + 1; j <= i; j += 1) {
+      const diff = values[j] - middle[i];
+      sumSq += diff * diff;
+    }
+    const stdDev = Math.sqrt(sumSq / period);
+    upper[i] = middle[i] + multiplier * stdDev;
+    lower[i] = middle[i] - multiplier * stdDev;
+  }
+  return { middle, upper, lower };
+}
+
 export function volumeRatio(candles, period = 20) {
   const volumes = candles.map((c) => Number(c.volume) || 0);
   const avg = sma(volumes, period);
@@ -248,6 +267,7 @@ export function computeIndicatorSet(candles) {
   const macdResult = macd(closes);
   const adxResult = adx(candles, 14);
   const st = supertrend(candles, 10, 3);
+  const bollinger = bollingerBands(closes, 20, 2);
   const vwapSeries = vwap(candles);
   const atrSeries = atr(candles, 14);
   const sr = supportResistance(candles, 20);
@@ -263,6 +283,9 @@ export function computeIndicatorSet(candles) {
     di_minus14: last(adxResult.minusDi),
     supertrend_10_3: last(st.value),
     supertrend_direction: last(st.direction),
+    bb_middle_20: last(bollinger.middle),
+    bb_upper_20: last(bollinger.upper),
+    bb_lower_20: last(bollinger.lower),
     vwap: last(vwapSeries),
     atr14: last(atrSeries),
     support_20: sr.support,

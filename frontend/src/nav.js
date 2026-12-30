@@ -6,8 +6,8 @@ export const PRIMARY_TABS = [
   { path: '/training', label: 'TRAINING', code: 'AT-02', icon: 'learning' },
   { path: '/backtest', label: 'BACKTESTING', code: 'AT-03', icon: 'strategies' },
   { path: '/reports', label: 'REPORTS', code: 'AT-04', icon: 'market' },
-  { path: '/risk', label: 'RISK', code: 'AT-05', icon: 'shield' },
-  { path: '/settings', label: 'SETTINGS', code: 'AT-06', icon: 'transcripts' },
+  { path: '/risk', label: 'STRATEGY & RISK', code: 'AT-05', icon: 'shield' },
+  { path: '/settings', label: 'SETTINGS', code: 'AT-07', icon: 'transcripts' },
 ]
 
 export const QUICK_LINKS = [
@@ -15,9 +15,9 @@ export const QUICK_LINKS = [
   { path: '/training', label: 'Training', code: 'AT-02', glyph: '⌁', state: 'active' },
   { path: '/backtest', label: 'Backtesting', code: 'AT-03', glyph: '▤', state: 'active' },
   { path: '/reports', label: 'Reports', code: 'AT-04', glyph: '▦', state: 'active' },
-  { path: '/risk', label: 'Risk', code: 'AT-05', glyph: '◈', state: 'active' },
-  { path: '/ledger', label: 'Ledger', code: 'AT-06', glyph: '₹', state: 'active' },
-  { path: '/settings', label: 'Settings', code: 'AT-07', glyph: '⚙', state: 'active' },
+  { path: '/risk', label: 'Strategy & Risk', code: 'AT-05', glyph: '◈', state: 'active' },
+  { path: '/ledger', label: 'Ledger', code: 'AT-07', glyph: '₹', state: 'active' },
+  { path: '/settings', label: 'Settings', code: 'AT-08', glyph: '⚙', state: 'active' },
 ]
 
 export const MODULE_GROUPS = [
@@ -33,10 +33,10 @@ export const MODULE_GROUPS = [
     label: 'Operations',
     items: [
       { path: '/reports', label: 'Reports', code: 'AT-04', state: 'active' },
-      { path: '/risk', label: 'Risk', code: 'AT-05', state: 'active' },
-      { path: '/contracts', label: 'Contracts', code: 'AT-05', state: 'active' },
-      { path: '/ledger', label: 'Ledger', code: 'AT-06', state: 'active' },
-      { path: '/settings', label: 'Settings', code: 'AT-07', state: 'active' },
+      { path: '/risk', label: 'Strategy & Risk', code: 'AT-05', state: 'active' },
+      { path: '/contracts', label: 'Contracts', code: 'AT-06', state: 'active' },
+      { path: '/ledger', label: 'Ledger', code: 'AT-07', state: 'active' },
+      { path: '/settings', label: 'Settings', code: 'AT-08', state: 'active' },
     ],
   },
 ]
@@ -90,13 +90,34 @@ export const PAGE_MENUS = {
       { key: 'trade-history', label: 'Trade History', icon: 'history' },
       { key: 'strategy-performance', label: 'Strategy Performance', icon: 'strategy' },
       { key: 'risk-drawdown', label: 'Risk & Drawdown', icon: 'shield' },
+      { key: 'post-market', label: 'Post-Market Analysis', icon: 'pulse' },
     ],
   },
   '/risk': {
     code: 'AT-05',
-    title: 'PORTFOLIO & RISK',
+    title: 'STRATEGY & RISK',
     items: [
-      { key: 'overview', label: 'Portfolio & Risk', icon: 'shield' },
+      { key: 'risk', label: 'Risk', icon: 'shield', path: '/risk' },
+      { key: 'portfolio', label: 'Portfolio', icon: 'wallet', path: '/portfolio' },
+      { key: 'versions', label: 'Strategy Versions', icon: 'strategy', path: '/strategy' },
+    ],
+  },
+  '/portfolio': {
+    code: 'AT-05',
+    title: 'STRATEGY & RISK',
+    items: [
+      { key: 'risk', label: 'Risk', icon: 'shield', path: '/risk' },
+      { key: 'portfolio', label: 'Portfolio', icon: 'wallet', path: '/portfolio' },
+      { key: 'versions', label: 'Strategy Versions', icon: 'strategy', path: '/strategy' },
+    ],
+  },
+  '/strategy': {
+    code: 'AT-06',
+    title: 'STRATEGY & RISK',
+    items: [
+      { key: 'risk', label: 'Risk', icon: 'shield', path: '/risk' },
+      { key: 'portfolio', label: 'Portfolio', icon: 'wallet', path: '/portfolio' },
+      { key: 'versions', label: 'Strategy Versions', icon: 'strategy', path: '/strategy' },
     ],
   },
   '/contracts': {

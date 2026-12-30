@@ -947,6 +947,56 @@ input, select, textarea { font-size: 16px !important; }
   stroke-linecap: round;
   stroke-linejoin: round;
 }
+.db-spinner {
+  display: block;
+  width: 16px;
+  height: 16px;
+  border: 2px solid rgba(143, 216, 226, 0.25);
+  border-top-color: var(--cyan);
+  border-radius: 50%;
+  animation: db-spin 0.8s linear infinite;
+}
+@keyframes db-spin {
+  to { transform: rotate(360deg); }
+}
+.restore-progress {
+  display: grid;
+  gap: 8px;
+  margin: 12px 0 4px;
+  padding: 12px;
+  border: 1px solid rgba(143, 216, 226, 0.2);
+  background: rgba(143, 216, 226, 0.04);
+}
+.restore-step {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  color: var(--dim);
+  font-family: var(--mono);
+  font-size: 9px;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+}
+.restore-step.active { color: var(--cyan); }
+.restore-step.done { color: var(--green); }
+.restore-step-mark {
+  display: inline-grid;
+  place-items: center;
+  width: 18px;
+  height: 18px;
+  border: 1px solid currentColor;
+  font-size: 8px;
+}
+.restore-step-mark .db-spinner {
+  width: 11px;
+  height: 11px;
+  border-width: 1.5px;
+}
+.restore-progress-message {
+  margin: 0;
+  color: var(--muted);
+  font-size: 10px;
+}
 
 /* Paper cash ledger */
 .paper-ledger-page { gap: 12px; }

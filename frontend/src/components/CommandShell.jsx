@@ -20,6 +20,12 @@ const inr = new Intl.NumberFormat('en-IN', {
 })
 
 const STATE_TEXT = { active: 'READY', locked: 'LOCKED', queued: 'QUEUED' }
+const RESTORE_STEPS = [
+  { key: 'verifying', label: 'Verify backup file' },
+  { key: 'saving_safety', label: 'Save safety backup' },
+  { key: 'restoring', label: 'Restore data' },
+]
+const RESTORE_STAGE_ORDER = ['preparing', 'verifying', 'saving_safety', 'restoring', 'complete']
 
 const CORE_STATE_TEXT = {
   online: 'ONLINE',
@@ -268,6 +274,17 @@ function CommandBar({ summary, health, config, refresh, error, logout, mobilePan
   const { status: agentStatus, connected, refresh: refreshAgent } = useAgentStream()
   const { switchMode, switching, target: switchingTarget } = useModeTransition()
   const [modeError, setModeError] = useState(null)
+  const [backupBusy, setBackupBusy] = useState(false)
+  const [backupResult, setBackupResult] = useState(null)
+  const [backupError, setBackupError] = useState(null)
+  const [restoreOpen, setRestoreOpen] = useState(false)
+  const [restoreBackups, setRestoreBackups] = useState([])
+  const [restoreFile, setRestoreFile] = useState('')
+  const [restorePhrase, setRestorePhrase] = useState('')
+  const [restoreBusy, setRestoreBusy] = useState(false)
+  const [restoreError, setRestoreError] = useState(null)
+  const [restoreNotice, setRestoreNotice] = useState(null)
+  const [restoreProgress, setRestoreProgress] = useState(null)
   const [livePromptOpen, setLivePromptOpen] = useState(false)
   const [paperWaitOpen, setPaperWaitOpen] = useState(false)
   const [livePhrase, setLivePhrase] = useState('')
@@ -317,6 +334,83 @@ function CommandBar({ summary, health, config, refresh, error, logout, mobilePan
     await refresh()
   }
 
+  const runBackup = async () => {
+    setBackupBusy(true)
+    setBackupError(null)
+    setBackupResult(null)
+    try {
+      setBackupResult(await api.dbBackup())
+    } catch (cause) {
+      setBackupError(cause?.message || 'Database backup failed.')
+    } finally {
+      setBackupBusy(false)
+    }
+  }
+
+  const openRestore = async () => {
+    setRestoreOpen(true)
+    setRestoreError(null)
+    setRestoreNotice(null)
+    setRestorePhrase('')
+    setRestoreBackups([])
+    setRestoreFile('')
+    setRestoreProgress(null)
+    try {
+      const data = await api.dbBackups()
+      const list = data?.backups ?? []
+      setRestoreBackups(list)
+      setRestoreFile(list[0]?.file ?? '')
+      if (!list.length) setRestoreError('No backup file is available. Create a backup first.')
+    } catch (cause) {
+      setRestoreError(cause?.message || 'Backups could not be loaded.')
+    }
+  }
+
+  const confirmRestore = async () => {
+    if (restorePhrase.trim().toUpperCase() !== 'RESTORE DATABASE') {
+      setRestoreError('Type RESTORE DATABASE to confirm.')
+      return
+    }
+    if (!restoreFile) {
+      setRestoreError('Select a backup file.')
+      return
+    }
+    setRestoreBusy(true)
+    setRestoreError(null)
+    setRestoreNotice(null)
+    setRestoreProgress({ stage: 'verifying', message: 'Starting restore and verifying the backup…' })
+    let pollActive = true
+    let pollInFlight = false
+    const poll = window.setInterval(async () => {
+      if (pollInFlight) return
+      pollInFlight = true
+      try {
+        const status = await api.dbRestoreStatus()
+        if (pollActive && status?.maintenance?.progress) setRestoreProgress(status.maintenance.progress)
+      } catch {
+        // Keep the last known stage while the restore request is active.
+      } finally {
+        pollInFlight = false
+      }
+    }, 600)
+    let restored = false
+    try {
+      const result = await api.dbRestore({ file: restoreFile, confirm: restorePhrase.trim() })
+      restored = true
+      setRestoreProgress({ stage: 'complete', message: 'Restore complete.' })
+      setRestoreNotice(`Restore complete from ${result.restored_file}. Safety backup: ${result.safety_backup}. Reloading…`)
+      window.setTimeout(() => window.location.reload(), 1800)
+    } catch (cause) {
+      setRestoreError(cause?.message || 'Database restore failed.')
+      setRestoreProgress(null)
+    } finally {
+      pollActive = false
+      window.clearInterval(poll)
+      // Keep the dialog locked after success until the page reloads.
+      if (!restored) setRestoreBusy(false)
+    }
+  }
+
   return (
     <>
     <footer className="cmd-bar">
@@ -347,6 +441,9 @@ function CommandBar({ summary, health, config, refresh, error, logout, mobilePan
         <span className="cmd-status">AGENT <b>{agentStatus?.agent_state ?? 'PAUSED'}</b></span>
         <span className="cmd-status">STREAM <b>{connected ? 'LIVE' : 'RECONNECTING'}</b></span>
         {error && <span className="cmd-status bad">TELEMETRY <b>OUTDATED</b></span>}
+        {backupBusy && <span className="cmd-status">DB BACKUP <b>RUNNING</b></span>}
+        {backupError && <span className="cmd-status bad" title={backupError}>DB BACKUP <b>FAILED</b></span>}
+        {backupResult && <span className="cmd-status">DB BACKUP <b>SAVED</b></span>}
       </div>
       <div className="cmd-group cmd-right">
         <span className="cmd-metric"><em>DB</em><b>{database?.latency_ms != null ? `${database.latency_ms}ms` : '—'}</b></span>
@@ -372,6 +469,40 @@ function CommandBar({ summary, health, config, refresh, error, logout, mobilePan
             <path d="M20 7v5h-5" />
             <path d="M19 12a7.5 7.5 0 0 0-13.2-4.9L4 9m0 0V4m0 5h5" />
             <path d="M5 12a7.5 7.5 0 0 0 13.2 4.9L20 15" />
+          </svg>
+        </button>
+        <button
+          type="button"
+          className="sprite-btn db-backup-btn"
+          onClick={runBackup}
+          disabled={backupBusy}
+          aria-busy={backupBusy}
+          aria-label="Back up database"
+          title={backupBusy ? 'Creating database backup…' : (backupError || (backupResult ? `Backup saved: ${backupResult.file}` : 'Back up database'))}
+        >
+          {backupBusy ? (
+            <span className="db-spinner" aria-hidden="true" />
+          ) : (
+            <svg className="cmd-icon" viewBox="0 0 24 24" aria-hidden="true">
+              <ellipse cx="12" cy="5" rx="7" ry="2.5" />
+              <path d="M5 5v7c0 1.4 3.1 2.5 7 2.5s7-1.1 7-2.5V5" />
+              <path d="M5 12v7c0 1.4 3.1 2.5 7 2.5s7-1.1 7-2.5v-7" />
+              <path d="M12 12v5" />
+              <path d="m9.5 14.5 2.5-2.5 2.5 2.5" />
+            </svg>
+          )}
+        </button>
+        <button
+          type="button"
+          className="sprite-btn db-restore-btn"
+          onClick={openRestore}
+          aria-label="Restore database from backup"
+          title="Restore database from backup"
+        >
+          <svg className="cmd-icon" viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M4 12a8 8 0 1 0 2.3-5.7" />
+            <path d="M4 4v4h4" />
+            <path d="M12 8v5l3 2" />
           </svg>
         </button>
         <button type="button" className="sprite-btn logout-btn" onClick={logout} aria-label="Log off" title="Log off">
@@ -430,6 +561,105 @@ function CommandBar({ summary, health, config, refresh, error, logout, mobilePan
             </div>
           </div>
           <div className="live-auth-stripe" />
+        </div>
+      </div>
+    )}
+    {backupBusy && (
+      <div className="module-overlay" role="dialog" aria-modal="true" aria-label="Back up database">
+        <div className="module-overlay-bg" aria-hidden="true" />
+        <div className="module-sheet" style={{ maxWidth: 560 }}>
+          <header className="module-sheet-head">
+            <div>
+              <span className="mono">DATABASE BACKUP</span>
+              <h2>BACK UP DATABASE</h2>
+            </div>
+          </header>
+          <div className="live-auth-body">
+            <div className="restore-progress" role="status" aria-live="polite">
+              <div className="restore-step active">
+                <span className="restore-step-mark"><span className="db-spinner" aria-hidden="true" /></span>
+                <span>Creating database backup</span>
+              </div>
+              <p className="restore-progress-message">Saving a full copy of the current database. Keep this page open.</p>
+            </div>
+          </div>
+        </div>
+      </div>
+    )}
+    {restoreOpen && (
+      <div className="module-overlay" role="dialog" aria-modal="true" aria-label="Restore database">
+        <button type="button" className="module-overlay-bg" onClick={() => { if (!restoreBusy) setRestoreOpen(false) }} aria-label="Close" />
+        <div className="module-sheet" style={{ maxWidth: 560 }}>
+          <header className="module-sheet-head">
+            <div>
+              <span className="mono">DATABASE RESTORE</span>
+              <h2>RESTORE DATABASE</h2>
+            </div>
+            <button type="button" className="sheet-close" onClick={() => setRestoreOpen(false)} disabled={restoreBusy} aria-label="Close">×</button>
+          </header>
+          <div className="live-auth-body">
+            <div className="live-auth-warning">
+              <span className="live-auth-warning-glyph">⚠</span>
+              <div>
+                <p className="live-auth-warn">This replaces all current database data. The app verifies the backup and saves a safety backup first. Type <b>RESTORE DATABASE</b> to confirm.</p>
+              </div>
+            </div>
+            {restoreProgress && (
+              <div className="restore-progress" role="status" aria-live="polite">
+                {RESTORE_STEPS.map((step, index) => {
+                  const activeIndex = RESTORE_STAGE_ORDER.indexOf(restoreProgress.stage)
+                  const stepState = restoreProgress.stage === 'complete' || activeIndex > index + 1
+                    ? 'done'
+                    : activeIndex === index + 1 ? 'active' : 'wait'
+                  return (
+                    <div className={`restore-step ${stepState}`} key={step.key}>
+                      <span className="restore-step-mark">
+                        {stepState === 'done' ? '✓' : (stepState === 'active' ? <span className="db-spinner" aria-hidden="true" /> : String(index + 1).padStart(2, '0'))}
+                      </span>
+                      <span>{step.label}</span>
+                    </div>
+                  )
+                })}
+                <p className="restore-progress-message">{restoreProgress.message || 'Working…'}</p>
+              </div>
+            )}
+            {restoreError && <p className="live-auth-error">{restoreError}</p>}
+            {restoreNotice && <p className="notice ok">{restoreNotice}</p>}
+            <label className="field">
+              <span>BACKUP FILE</span>
+              <select value={restoreFile} onChange={(event) => setRestoreFile(event.target.value)} disabled={restoreBusy || restoreBackups.length === 0}>
+                {restoreBackups.length === 0 ? (
+                  <option value="">NO BACKUPS FOUND</option>
+                ) : restoreBackups.map((backup) => (
+                  <option key={backup.file} value={backup.file}>
+                    {backup.file} · {Math.max(1, Math.round(backup.size_bytes / 1024))} KB · {new Date(backup.modified_at).toLocaleString('en-GB', { hour12: false })}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <label className="field">
+              <span>CONFIRMATION PHRASE</span>
+              <input
+                type="text"
+                value={restorePhrase}
+                onChange={(event) => setRestorePhrase(event.target.value)}
+                placeholder="RESTORE DATABASE"
+                disabled={restoreBusy}
+                autoFocus
+              />
+            </label>
+            <div className="live-auth-actions">
+              <button type="button" className="angle-btn live-auth-cancel" onClick={() => setRestoreOpen(false)} disabled={restoreBusy}>CANCEL</button>
+              <button
+                type="button"
+                className="angle-btn danger live-auth-confirm"
+                onClick={confirmRestore}
+                disabled={restoreBusy || !restoreFile || restorePhrase.trim().toUpperCase() !== 'RESTORE DATABASE'}
+              >
+                {restoreBusy ? 'RESTORING' : 'RESTORE DATABASE'}
+              </button>
+            </div>
+          </div>
         </div>
       </div>
     )}

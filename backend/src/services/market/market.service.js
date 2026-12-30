@@ -28,6 +28,7 @@ import {
 } from './candle.service.js';
 import { refreshOptionQuotes, getStoredOptionChain, captureOptionChain } from './optionchain.service.js';
 import { limiters } from '../broker/angel.client.js';
+import { isMaintenanceLocked, beginGuardedTask } from '../maintenance.service.js';
 
 const state = {
   feedDesired: false,
@@ -76,6 +77,7 @@ export function stopFeed() {
 }
 
 export async function syncLiveQuotes() {
+  if (isMaintenanceLocked()) return { skipped: true, reason: 'Database maintenance is active.' };
   if (state.quoteSyncInFlight) return { skipped: true };
   if (!isMarketOpen()) return { skipped: true, reason: 'Market closed.' };
   // WebSocket ticks already drive live quotes and candles. REST quotes are a
@@ -95,6 +97,20 @@ export async function syncLiveQuotes() {
   }
 }
 
+// Market timer callbacks are tracked so a database restore can wait for an
+// already-running write instead of racing with it.
+async function runMarketTask(name, task) {
+  if (isMaintenanceLocked()) return;
+  const done = beginGuardedTask();
+  try {
+    await task();
+  } catch (error) {
+    console.error(`[market] ${name} error:`, error.message);
+  } finally {
+    done();
+  }
+}
+
 export function startMarketTimers() {
   if (state.quotePollTimer) return;
   // Continue any 5-minute candle that was in progress before a restart.
@@ -102,23 +118,26 @@ export function startMarketTimers() {
   // REST quote polling keeps quotes and the live candle builder alive even when
   // the WebSocket stream is unavailable. Only real broker quotes are used.
   state.quotePollTimer = setInterval(() => {
-    void syncLiveQuotes();
-    void flushExpiredCandles();
+    void runMarketTask('quote poll', async () => {
+      await Promise.all([syncLiveQuotes(), flushExpiredCandles()]);
+    });
   }, 3000);
   state.quotePollTimer.unref?.();
   state.candleFlushTimer = setInterval(() => {
-    void flushExpiredCandles();
+    void runMarketTask('candle flush', () => flushExpiredCandles());
   }, 5000);
   state.candleFlushTimer.unref?.();
   // Persist active builders every second so a restart does not break the bucket.
   state.builderSaveTimer = setInterval(() => {
-    saveBuildersSnapshot();
+    void runMarketTask('builder snapshot', async () => {
+      saveBuildersSnapshot();
+    });
   }, 1000);
   state.builderSaveTimer.unref?.();
 }
 
 export function stopMarketTimers() {
-  saveBuildersSnapshot();
+  if (!isMaintenanceLocked()) saveBuildersSnapshot();
   if (state.quotePollTimer) clearInterval(state.quotePollTimer);
   if (state.candleFlushTimer) clearInterval(state.candleFlushTimer);
   if (state.builderSaveTimer) clearInterval(state.builderSaveTimer);

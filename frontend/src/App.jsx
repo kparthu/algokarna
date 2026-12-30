@@ -7,9 +7,11 @@ import Backtest from './pages/Backtest'
 import Contracts from './pages/Contracts'
 import Ledger from './pages/Ledger'
 import Login from './pages/Login'
+import Portfolio from './pages/Portfolio'
 import Reports from './pages/Reports'
 import Risk from './pages/Risk'
 import Settings from './pages/Settings'
+import StrategyVersions from './pages/StrategyVersions'
 
 function BootScreen() {
   return (
@@ -67,6 +69,8 @@ export default function App() {
           <Route path="backtest" element={<Backtest />} />
           <Route path="reports" element={<Reports />} />
           <Route path="risk" element={<Risk />} />
+          <Route path="portfolio" element={<Portfolio />} />
+          <Route path="strategy" element={<StrategyVersions />} />
           <Route path="contracts" element={<Contracts />} />
           <Route path="ledger" element={<Ledger />} />
           <Route path="settings" element={<Settings />} />

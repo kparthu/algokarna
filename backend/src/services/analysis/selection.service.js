@@ -4,6 +4,8 @@ import { getLatestQuoteWithFreshness } from '../market/tick.service.js';
 import { analyzeOptionContract, evaluateAffordability } from './optionAnalysis.service.js';
 import { roundTripCharges } from '../../lib/charges.js';
 import { buildPositionPlan } from '../risk.service.js';
+import { evaluateOptionPremiumMomentum, STRATEGY_ID as OPTION_PREMIUM_MOMENTUM_ID } from '../strategy/optionPremiumMomentum.service.js';
+import { BASELINE_STRATEGY_ID } from '../strategy/strategyRegistry.service.js';
 
 function clamp(value, min, max) {
   return Math.max(min, Math.min(max, value));
@@ -14,18 +16,27 @@ function round(value, digits = 2) {
   return Number(Number(value).toFixed(digits));
 }
 
-function selectionLimits() {
+function limitValue(overrides, key, fallback) {
+  const raw = overrides?.[key];
+  if (raw === undefined || raw === null || raw === '') return fallback;
+  const n = Number(raw);
+  return Number.isFinite(n) ? n : fallback;
+}
+
+// Defaults come from environment config. A resolved strategy version supplies
+// the same keys through optionLimits, so PAPER and LIVE use one filter set.
+function selectionLimits(overrides = null) {
   return {
-    minPremium: config.optionMinPremium,
-    maxPremium: config.optionMaxPremium,
-    maxOtmPct: config.optionMaxOtmPct,
-    maxBreakevenMovePct: config.optionMaxBreakevenMovePct,
-    minDaysToExpiry: config.optionMinDaysToExpiry,
-    minAbsDelta: config.optionMinAbsDelta,
-    maxAbsDelta: config.optionMaxAbsDelta,
-    maxSpreadPct: config.optionMaxSpreadPct,
-    minVolume: config.optionMinVolume,
-    minOpenInterest: config.optionMinOpenInterest,
+    minPremium: limitValue(overrides, 'minPremium', config.optionMinPremium),
+    maxPremium: limitValue(overrides, 'maxPremium', config.optionMaxPremium),
+    maxOtmPct: limitValue(overrides, 'maxOtmPct', config.optionMaxOtmPct),
+    maxBreakevenMovePct: limitValue(overrides, 'maxBreakevenMovePct', config.optionMaxBreakevenMovePct),
+    minDaysToExpiry: limitValue(overrides, 'minDaysToExpiry', config.optionMinDaysToExpiry),
+    minAbsDelta: limitValue(overrides, 'minAbsDelta', config.optionMinAbsDelta),
+    maxAbsDelta: limitValue(overrides, 'maxAbsDelta', config.optionMaxAbsDelta),
+    maxSpreadPct: limitValue(overrides, 'maxSpreadPct', config.optionMaxSpreadPct),
+    minVolume: limitValue(overrides, 'minVolume', config.optionMinVolume),
+    minOpenInterest: limitValue(overrides, 'minOpenInterest', config.optionMinOpenInterest),
   };
 }
 
@@ -178,7 +189,7 @@ export function evaluateLiquidity({ quote, limits = selectionLimits() }) {
   };
 }
 
-export function contractQualityScore({ quote, freshness, spreadPct, contract, spot }) {
+export function contractQualityScore({ quote, freshness, spreadPct, contract, spot, maxSpreadPct = config.optionMaxSpreadPct }) {
   let score = 50;
   if (quote?.volume != null) {
     if (quote.volume >= 10000) score += 15;
@@ -197,7 +208,7 @@ export function contractQualityScore({ quote, freshness, spreadPct, contract, sp
   if (spreadPct != null) {
     if (spreadPct <= 0.5) score += 12;
     else if (spreadPct <= 1) score += 8;
-    else if (spreadPct <= config.optionMaxSpreadPct) score += 3;
+    else if (spreadPct <= maxSpreadPct) score += 3;
     else score -= 25;
   } else {
     score -= 15;
@@ -377,8 +388,23 @@ export async function scanSide({
   riskBlockers = [],
   riskLimits = null,
   remainingDailyLoss = null,
+  // Strategy-version option filters and technical-score thresholds. When
+  // omitted, environment config defaults are used (tests and legacy callers).
+  optionLimits = null,
+  minTechnicalScore = 55,
+  neutralMinTechnicalScore = 60,
+  // Strategy type. 'baseline' keeps the existing shared engine unchanged;
+  // 'option_premium_momentum' adds the premium momentum conditions alongside
+  // the same data, liquidity, affordability, risk-fit and anti-spike checks.
+  strategyId = BASELINE_STRATEGY_ID,
+  // Optional data source for as-of replay. When omitted, live stored candles
+  // and live quotes are used. The replay passes causal slices of stored data.
+  dataSource = null,
 }) {
-  const limits = selectionLimits();
+  const loadCandles = dataSource?.getCandles ?? ((token) => getStoredCandles(token, config.candleInterval, 200));
+  const loadQuote = dataSource?.getQuote ?? ((token, at) => getLatestQuoteWithFreshness(token, at));
+  const usePremiumMomentum = strategyId === OPTION_PREMIUM_MOMENTUM_ID;
+  const limits = selectionLimits(optionLimits);
   const sideContracts = contracts.filter((contract) => contract.option_type === side);
   const directionScore = niftyAnalysis?.direction_scores?.[side] ?? null;
   const niftyDirection = niftyAnalysis?.direction ?? 'neutral';
@@ -387,8 +413,8 @@ export async function scanSide({
   let technicalEligibleCount = 0;
 
   for (const contract of sideContracts) {
-    const candles = await getStoredCandles(contract.instrument_token, config.candleInterval, 200);
-    const { quote, freshness } = getLatestQuoteWithFreshness(contract.instrument_token, now);
+    const candles = await loadCandles(contract.instrument_token);
+    const { quote, freshness } = await loadQuote(contract.instrument_token, now);
     const executablePremium = quote?.ask ?? quote?.ltp ?? null;
     const affordability = evaluateAffordability({
       contract,
@@ -409,7 +435,7 @@ export async function scanSide({
       side, strike: contract.strike, spot, expiry, now, quote, limits,
     });
     const qualityScore = contractQualityScore({
-      quote, freshness, spreadPct: liquidity.spread_pct, contract, spot,
+      quote, freshness, spreadPct: liquidity.spread_pct, contract, spot, maxSpreadPct: limits.maxSpreadPct,
     });
     const analysis = analyzeOptionContract({
       contract,
@@ -422,8 +448,13 @@ export async function scanSide({
       requiredCandles,
       contractQuality: qualityScore,
       affordability,
+      maxSpreadPct: limits.maxSpreadPct,
     });
     const atrValue = analysis.indicators?.atr14 ?? null;
+    // Additional strategy: evaluate the contract's own premium candles only.
+    const premiumMomentum = usePremiumMomentum
+      ? evaluateOptionPremiumMomentum({ side, candles, now })
+      : null;
     const entrySpike = evaluateEntrySpike({ candles, premium: executablePremium, atr: atrValue, limits: riskLimits ?? {} });
     const riskFit = riskLimits
       ? evaluateRiskFit({ premium: executablePremium, lotSize: contract.lot_size, limits: riskLimits, atr: atrValue, remainingDailyLoss })
@@ -456,19 +487,31 @@ export async function scanSide({
     if (analysis.status !== 'READY' && reasons.length === 0) {
       addReason(`Option analysis status is ${analysis.status}.`);
     }
-    if (analysis.option_momentum_pct == null) addReason('Option premium momentum is unavailable.');
-    else if (analysis.option_momentum_pct <= 0) addReason('Premium momentum is not positive.');
-    const minScore = niftyDirection === 'neutral' ? 60 : 55;
-    if (analysis.option_technical_score == null || analysis.option_technical_score < minScore) {
-      addReason(`Option technical score ${analysis.option_technical_score ?? '—'} is below ${minScore}.`);
+    if (usePremiumMomentum) {
+      // 5. Option Premium Momentum strategy conditions (premium candles only).
+      if (!premiumMomentum.data_ok) addReason(premiumMomentum.reason);
+      else if (!premiumMomentum.signal) {
+        for (const reason of premiumMomentum.reasons) addReason(reason);
+      }
+    } else {
+      if (analysis.option_momentum_pct == null) addReason('Option premium momentum is unavailable.');
+      else if (analysis.option_momentum_pct <= 0) addReason('Premium momentum is not positive.');
+      const minScore = niftyDirection === 'neutral' ? Number(neutralMinTechnicalScore) : Number(minTechnicalScore);
+      if (analysis.option_technical_score == null || analysis.option_technical_score < minScore) {
+        addReason(`Option technical score ${analysis.option_technical_score ?? '—'} is below ${minScore}.`);
+      }
+      // 5b. Anti-spike entry: do not buy the top of an impulse candle.
+      for (const reason of entrySpike.reasons) addReason(reason);
+      // 6. NIFTY directional alignment.
+      const opposite = (side === 'CE' && niftyDirection === 'bearish') || (side === 'PE' && niftyDirection === 'bullish');
+      if (opposite) addReason(`Option direction conflicts with NIFTY ${niftyDirection}.`);
+      if (analysis.signal_relationship && /PREMIUM DIVERGENCE|NOT ALIGNED/.test(analysis.signal_relationship)) {
+        addReason(analysis.signal_relationship);
+      }
     }
-    // 5b. Anti-spike entry: do not buy the top of an impulse candle.
-    for (const reason of entrySpike.reasons) addReason(reason);
-    // 6. NIFTY directional alignment.
-    const opposite = (side === 'CE' && niftyDirection === 'bearish') || (side === 'PE' && niftyDirection === 'bullish');
-    if (opposite) addReason(`Option direction conflicts with NIFTY ${niftyDirection}.`);
-    if (analysis.signal_relationship && /PREMIUM DIVERGENCE|NOT ALIGNED/.test(analysis.signal_relationship)) {
-      addReason(analysis.signal_relationship);
+    if (usePremiumMomentum) {
+      // Shared anti-spike entry check still applies to the new strategy.
+      for (const reason of entrySpike.reasons) addReason(reason);
     }
     // Setup checks above do not depend on capital, risk budget or gate state.
     const technicalReasons = [...reasons];
@@ -524,6 +567,7 @@ export async function scanSide({
       risk_fit_reason: riskFit.reason ?? null,
       risk_fit_detail: riskFit,
       entry_spike: entrySpike,
+      ...(premiumMomentum ? { premium_momentum_strategy: premiumMomentum } : {}),
       execution_eligibility: executionEligible ? 'PASS' : 'FAIL',
       execution_reason: executionEligible ? 'All mandatory option checks passed.' : (allBlockers[0] ?? 'Not eligible.'),
       rejection_reason: executionEligible ? null : allBlockers.join(' · '),
@@ -626,6 +670,7 @@ export async function scanSide({
         candidate_diagnostics: diagnostics,
         candidates: topCandidates.map((row, index) => candidateDiagnostic(row, index + 1)),
         option_analysis: best.analysis.option_analysis,
+        ...(best.premium_momentum_strategy ? { premium_momentum_strategy: best.premium_momentum_strategy } : {}),
         analysis_contract: best,
         reason: 'Contract passed every mandatory option check and ranked highest.',
       }

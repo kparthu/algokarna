@@ -1,7 +1,71 @@
 // Deterministic signal engine. Separates market direction, CE condition, PE condition,
 // market regime, entry eligibility and final decision. Every NO_TRADE has a measurable reason.
+import {
+  evaluateOptionPremiumMomentum,
+  STRATEGY_ID as OPTION_PREMIUM_MOMENTUM_ID,
+  STRATEGY_NAME as OPTION_PREMIUM_MOMENTUM_NAME,
+} from '../strategy/optionPremiumMomentum.service.js';
+import { BASELINE_STRATEGY_ID, strategyInfo } from '../strategy/strategyRegistry.service.js';
 
-export function conditionFromOption(analysis, side, niftyDirection) {
+// Additional strategy condition adapter. CE and PE use the same bullish premium
+// rules; the side only labels the output. No NIFTY direction filter is applied.
+export function conditionFromPremiumMomentum(evaluation, side) {
+  const sideExpectation = side === 'CE' ? 'bullish' : 'bearish';
+  if (!evaluation) {
+    return {
+      label: 'INSUFFICIENT_DATA',
+      eligible: false,
+      score: null,
+      side_expectation: sideExpectation,
+      strategy_id: OPTION_PREMIUM_MOMENTUM_ID,
+      reasons: [`${side} option premium momentum data is unavailable.`],
+    };
+  }
+  if (!evaluation.data_ok) {
+    return {
+      label: 'DATA_BLOCKED',
+      eligible: false,
+      score: null,
+      side_expectation: sideExpectation,
+      strategy_id: evaluation.strategy_id,
+      data_status: evaluation.data_status,
+      reasons: [evaluation.reason],
+    };
+  }
+  if (!evaluation.signal) {
+    return {
+      label: 'WEAK',
+      eligible: false,
+      score: null,
+      side_expectation: sideExpectation,
+      strategy_id: evaluation.strategy_id,
+      conditions: evaluation.conditions,
+      failed_conditions: evaluation.failed_conditions,
+      indicators: evaluation.indicators,
+      reasons: evaluation.reasons?.length ? evaluation.reasons : [evaluation.reason],
+    };
+  }
+  return {
+    label: 'FAVOURABLE',
+    eligible: true,
+    score: null,
+    side_expectation: sideExpectation,
+    strategy_id: evaluation.strategy_id,
+    conditions: evaluation.conditions,
+    failed_conditions: [],
+    indicators: evaluation.indicators,
+    reasons: [evaluation.reason],
+  };
+}
+
+export function evaluatePremiumMomentumSides({ ceCandles = [], peCandles = [], now = new Date() } = {}) {
+  return {
+    CE: evaluateOptionPremiumMomentum({ side: 'CE', candles: ceCandles, now }),
+    PE: evaluateOptionPremiumMomentum({ side: 'PE', candles: peCandles, now }),
+  };
+}
+
+export function conditionFromOption(analysis, side, niftyDirection, { minTechnicalScore = 55, neutralMinTechnicalScore = 60 } = {}) {
   if (!analysis) return { label: 'INSUFFICIENT_DATA', reasons: [`${side} contract data is unavailable.`] };
   const score = analysis.option_technical_score;
   const reasons = [];
@@ -20,7 +84,7 @@ export function conditionFromOption(analysis, side, niftyDirection) {
   if (analysis.signal_relationship && /PREMIUM DIVERGENCE|NOT ALIGNED/.test(analysis.signal_relationship)) {
     reasons.push(analysis.signal_relationship);
   }
-  const minScore = niftyDirection === 'neutral' ? 60 : 55;
+  const minScore = niftyDirection === 'neutral' ? Number(neutralMinTechnicalScore) : Number(minTechnicalScore);
   if (score == null || score < minScore) {
     reasons.push(`${side} option technical score ${score ?? '—'} is below the ${minScore} confirmation threshold.`);
   }
@@ -37,17 +101,31 @@ export function conditionFromOption(analysis, side, niftyDirection) {
   return { label, eligible, score, side_expectation: sideExpectation, reasons };
 }
 
-export function generateSignal({ niftyAnalysis, ceAnalysis, peAnalysis, expiry, now = new Date() }) {
+export function generateSignal({
+  niftyAnalysis, ceAnalysis, peAnalysis, expiry, now = new Date(),
+  minTechnicalScore = 55, neutralMinTechnicalScore = 60,
+  strategyId = BASELINE_STRATEGY_ID,
+  ceStrategySignal = null, peStrategySignal = null,
+}) {
   const niftyDirection = niftyAnalysis?.direction ?? 'neutral';
-  const ceCondition = conditionFromOption(ceAnalysis, 'CE', niftyDirection);
-  const peCondition = conditionFromOption(peAnalysis, 'PE', niftyDirection);
+  const scoreThresholds = { minTechnicalScore, neutralMinTechnicalScore };
+  const usePremiumMomentum = strategyId === OPTION_PREMIUM_MOMENTUM_ID;
+  const strategyName = strategyInfo(strategyId).name;
+  const ceCondition = usePremiumMomentum
+    ? conditionFromPremiumMomentum(ceStrategySignal, 'CE')
+    : conditionFromOption(ceAnalysis, 'CE', niftyDirection, scoreThresholds);
+  const peCondition = usePremiumMomentum
+    ? conditionFromPremiumMomentum(peStrategySignal, 'PE')
+    : conditionFromOption(peAnalysis, 'PE', niftyDirection, scoreThresholds);
   const reasons = [];
 
-  if (!niftyAnalysis || niftyAnalysis.status === 'INSUFFICIENT_DATA') {
-    reasons.push(...(niftyAnalysis?.reasons ?? ['NIFTY analysis is unavailable.']));
-  }
-  if (niftyAnalysis?.output === 'CONFLICTING_DATA') {
-    reasons.push('Market indicator families conflict; wait for a clearer read.');
+  if (!usePremiumMomentum) {
+    if (!niftyAnalysis || niftyAnalysis.status === 'INSUFFICIENT_DATA') {
+      reasons.push(...(niftyAnalysis?.reasons ?? ['NIFTY analysis is unavailable.']));
+    }
+    if (niftyAnalysis?.output === 'CONFLICTING_DATA') {
+      reasons.push('Market indicator families conflict; wait for a clearer read.');
+    }
   }
 
   const ceEligible = ceCondition.eligible === true;
@@ -68,10 +146,20 @@ export function generateSignal({ niftyAnalysis, ceAnalysis, peAnalysis, expiry, 
     finalDecision = chosenSide === 'CE' ? 'BUY_CE' : 'BUY_PE';
     entryEligibility = 'ELIGIBLE';
     const analysis = chosenSide === 'CE' ? ceAnalysis : peAnalysis;
-    confidence = analysis?.option_technical_score ?? null;
-    reasons.push(`${chosenSide} option contract passed candle, freshness, liquidity, affordability and technical checks.`);
+    if (usePremiumMomentum) {
+      const chosenEvaluation = chosenSide === 'CE' ? ceStrategySignal : peStrategySignal;
+      confidence = chosenEvaluation?.indicators?.last_close != null
+        ? null
+        : (analysis?.option_technical_score ?? null);
+      reasons.push(`${chosenSide} option premium passed all four ${OPTION_PREMIUM_MOMENTUM_NAME} conditions on its own premium candles.`);
+    } else {
+      confidence = analysis?.option_technical_score ?? null;
+      reasons.push(`${chosenSide} option contract passed candle, freshness, liquidity, affordability and technical checks.`);
+    }
     if (tieCondition) {
-      reasons.push(`Both sides passed; ${chosenSide} has the higher option technical score.`);
+      reasons.push(usePremiumMomentum
+        ? `Both sides passed ${OPTION_PREMIUM_MOMENTUM_NAME}; ${chosenSide} has the higher option technical score.`
+        : `Both sides passed; ${chosenSide} has the higher option technical score.`);
     }
   } else {
     if (ceCondition.reasons?.length) reasons.push(`CE blocked: ${ceCondition.reasons[0]}`);
@@ -95,6 +183,12 @@ export function generateSignal({ niftyAnalysis, ceAnalysis, peAnalysis, expiry, 
     selected_side: chosenSide,
     confidence,
     confidence_kind: 'OPTION TECHNICAL SCORE · NOT A WIN PROBABILITY',
+    strategy_id: strategyId,
+    strategy_name: strategyName,
+    strategy_conditions: {
+      CE: ceCondition,
+      PE: peCondition,
+    },
     reasons,
   };
 }

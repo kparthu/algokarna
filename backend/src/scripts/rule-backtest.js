@@ -2,13 +2,19 @@
 // Replays the engine entry path causally (spot direction -> nearest ATM option
 // -> option technical check -> position plan) and compares exit/entry rules.
 // Reads DB only; writes nothing.
-import { many, closePool } from '../db.js';
-import { computeIndicatorSet } from '../lib/indicators.js';
+import { many, one, closePool } from '../db.js';
+import { computeIndicatorSet, atr as atrSeries } from '../lib/indicators.js';
 import { estimateOptionCharges } from '../lib/charges.js';
 import { analyzeUnderlying } from '../services/analysis/regime.service.js';
 import { analyzeOptionContract } from '../services/analysis/optionAnalysis.service.js';
-import { evaluateStrikeSuitability } from '../services/analysis/selection.service.js';
-import { buildPositionPlan } from '../services/risk.service.js';
+import { evaluateStrikeSuitability, scanSide, selectFinalSide } from '../services/analysis/selection.service.js';
+import { generateSignal } from '../services/analysis/signal.service.js';
+import { classifyMarketCondition, analyzeOptionPremium } from '../services/analysis/marketAnalysis.service.js';
+import { computeTradeQualityScore, getQualityWeights } from '../services/analysis/qualityScore.service.js';
+import { buildPositionPlan, computeRiskLimits, remainingDailyLossBudget } from '../services/risk.service.js';
+import { config } from '../config.js';
+import { canEnterNewTrade } from '../lib/time.js';
+import { getPaperAccountSnapshot } from '../services/ledger.service.js';
 import { computeTrailingStop } from '../services/trailingStop.service.js';
 
 const CAPITAL = 10000;
@@ -120,8 +126,8 @@ const spotCandles = spotRows.map((r) => ({
 const spotByTs = new Map(spotCandles.map((c) => [c.ts, c]));
 
 const optRows = await many(
-  `SELECT i.instrument_token, i.symbol, i.expiry, i.strike, i.option_type, i.lot_size,
-          c.ts, c.open, c.high, c.low, c.close, c.volume
+  `SELECT i.instrument_token, i.symbol, i.expiry::text AS expiry_text, i.strike, i.option_type, i.lot_size,
+          c.ts, c.open, c.high, c.low, c.close, c.volume, c.open_interest
      FROM instruments i
      JOIN candles c ON c.instrument_token = i.instrument_token
     WHERE i.option_type IN ('CE','PE') AND i.expiry IS NOT NULL
@@ -134,21 +140,28 @@ for (const r of optRows) {
   if (!contractsByToken.has(token)) {
     contractsByToken.set(token, {
       token,
+      instrument_token: Number(r.instrument_token),
+      name: 'NIFTY',
+      instrument_type: 'OPTIDX',
+      tick_size: 0.05,
       symbol: r.symbol,
-      expiry: new Date(r.expiry).toISOString().slice(0, 10),
+      expiry: String(r.expiry_text).slice(0, 10),
       strike: Number(r.strike),
       option_type: r.option_type,
       lot_size: Number(r.lot_size) || LOT,
       candles: [],
       byTs: new Map(),
+      days: new Set(),
     });
   }
   const c = {
-    ts: new Date(r.ts).getTime(), open: +r.open, high: +r.high, low: +r.low, close: +r.close, volume: +r.volume || 0,
+    ts: new Date(r.ts).getTime(), open: +r.open, high: +r.high, low: +r.low, close: +r.close,
+    volume: +r.volume || 0, open_interest: r.open_interest == null ? null : +r.open_interest,
   };
   const contract = contractsByToken.get(token);
   contract.candles.push(c);
   contract.byTs.set(c.ts, c);
+  contract.days.add(istDateKey.format(new Date(c.ts)));
 }
 const contracts = [...contractsByToken.values()];
 const tradingDays = [...new Set(
@@ -480,14 +493,17 @@ function summarize(label, result) {
 }
 
 const verbose = process.argv.includes('--verbose');
-const oldRes = runScenario(OLD_RULES, { verbose });
-const newRes = runScenario(NEW_RULES, { verbose });
-const finalRes = runScenario(FINAL_RULES, { verbose });
-summarize('OLD RULES (pre-22 Dec fix)', oldRes);
-summarize('NEW RULES (migration 008)', newRes);
-summarize('FINAL RULES (risk 6%, other new rules)', finalRes);
+const postMarketMode = process.argv.includes('--post-market');
+if (!postMarketMode) {
+  const oldRes = runScenario(OLD_RULES, { verbose });
+  const newRes = runScenario(NEW_RULES, { verbose });
+  const finalRes = runScenario(FINAL_RULES, { verbose });
+  summarize('OLD RULES (pre-22 Dec fix)', oldRes);
+  summarize('NEW RULES (migration 008)', newRes);
+  summarize('FINAL RULES (risk 6%, other new rules)', finalRes);
+}
 
-if (process.argv.includes('--sweep')) {
+if (process.argv.includes('--sweep') && !postMarketMode) {
   // One-factor-at-a-time variants around the new profile.
   const variants = [
     ['risk 4%', { ...NEW_RULES, name: 'risk 4%', riskPct: 4 }],
@@ -533,6 +549,614 @@ if (process.argv.includes('--sweep')) {
     const res = runScenario(rules);
     const m = res.metrics;
     console.log(`${label.padEnd(24)} trades=${String(m.trades).padStart(2)} win%=${String(m.win_rate_pct ?? '-').padStart(5)} net=${String(m.net_pnl).padStart(9)} pf=${String(m.profit_factor ?? '-').padStart(4)} dd=${String(m.max_drawdown).padStart(8)} exits=${JSON.stringify(m.exit_reasons)}`);
+  }
+}
+
+if (postMarketMode) {
+  // Test the 28 Dec post-market loss-prevention recommendations on stored data
+  // with the saved paper limits. Read-only: no strategy or config is changed.
+  // The entry path reuses the live agent functions (scanSide -> selectFinalSide
+  // -> generateSignal -> market condition -> quality score -> gate -> plan) on
+  // causal slices of stored candles. Live quotes and bid/ask are not stored,
+  // so each quote uses the next 5-minute candle open (or the last close) and
+  // fresh liquidity fields from the last completed candle.
+  const saved = await computeRiskLimits('paper');
+  const weights = await getQualityWeights();
+  const actualTrades = await many(
+    `SELECT to_char(j.entry_time AT TIME ZONE 'Asia/Kolkata','YYYY-MM-DD') AS day,
+            to_char(j.entry_time AT TIME ZONE 'Asia/Kolkata','HH24:MI') AS t,
+            j.symbol, j.option_type, round(j.net_pnl::numeric, 2)::float AS net_pnl,
+            d.market_condition->>'condition' AS cond
+       FROM trade_journal j LEFT JOIN trade_decisions d ON d.id = j.decision_id
+      WHERE j.mode = 'paper' ORDER BY j.entry_time`,
+  );
+  const isStopLike = (reason) => ['STOP_LOSS', 'TRAILING_STOP', 'BREAKEVEN_STOP'].includes(String(reason || '').toUpperCase());
+  const hhmm = (value) => {
+    const [h, m] = String(value || '15:05').split(':').map(Number);
+    return (Number.isFinite(h) ? h : 15) * 60 + (Number.isFinite(m) ? m : 5);
+  };
+  const sliceUpTo = (arr, cutoff, limit) => {
+    let lo = 0; let hi = arr.length - 1; let idx = -1;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      if (arr[mid].ts <= cutoff) { idx = mid; lo = mid + 1; } else hi = mid - 1;
+    }
+    if (idx < 0) return [];
+    return arr.slice(Math.max(0, idx + 1 - limit), idx + 1);
+  };
+  const spotDayCount = new Map();
+  for (const c of spotCandles) {
+    const k = istDateKey.format(new Date(c.ts));
+    spotDayCount.set(k, (spotDayCount.get(k) ?? 0) + 1);
+  }
+  const liveDays = [...new Set(contracts.flatMap((c) => [...c.days]))]
+    .filter((d) => (spotDayCount.get(d) ?? 0) >= 40).sort();
+  const contractsForDay = (day) => {
+    const expiry = [...new Set(contracts.filter((c) => c.expiry >= day && c.days.has(day)).map((c) => c.expiry))].sort()[0];
+    return expiry ? contracts.filter((c) => c.expiry === expiry && c.days.has(day)) : [];
+  };
+  const saveResults = process.argv.includes('--save');
+  const targetDay = process.env.REPLAY_REPORT_DAY
+    || [...new Set(actualTrades.map((trade) => trade.day))].sort().pop()
+    || liveDays[liveDays.length - 1]
+    || null;
+  if (saveResults) {
+    if (process.env.REPLAY_ONLY_BASE) throw new Error('--save needs the full scenario set; remove REPLAY_ONLY_BASE.');
+    if (!targetDay) throw new Error('No target day is available for saving backtest results.');
+    const reportRow = await one(`SELECT id FROM post_market_reports WHERE day = $1 AND mode = 'paper'`, [targetDay]);
+    if (!reportRow) throw new Error(`No stored paper post-market report for ${targetDay}. Run the analysis first.`);
+  }
+
+  async function runLiveGateScenario(rules) {
+    const trades = [];
+    const blocked = { condition: 0, quality: 0, gate: 0, no_contract: 0, no_signal: 0, plan: 0, risk_budget: 0, momentum_guard: 0 };
+    const guardBlocked = [];
+    const dayFilter = process.env.REPLAY_DAYS ? process.env.REPLAY_DAYS.split(',') : null;
+    const dayList = dayFilter ? liveDays.filter((d) => dayFilter.includes(d)) : liveDays;
+
+    for (const day of dayList) {
+      const dayContracts = contractsForDay(day);
+      if (!dayContracts.length) continue;
+      const expiry = dayContracts[0].expiry;
+      const contractByToken = new Map(dayContracts.map((c) => [String(c.instrument_token), c]));
+      // Opening paper capital for the day from the paper ledger (same source as
+      // the live risk state): configured capital plus cash entries and prior P&L.
+      const snapshot = await getPaperAccountSnapshot(day);
+      const openingCapital = Number(snapshot.configured) > 0 ? Number(snapshot.configured) : Number(saved.capital);
+      const dayLimits = await computeRiskLimits('paper', { openingCapital, capitalSource: 'paper_ledger' });
+      const limits = {
+        ...dayLimits,
+        trail_activation_pct: rules.trailActivationPct ?? dayLimits.trail_activation_pct,
+        trailing_stop_pct: rules.trailingStopPct ?? dayLimits.trailing_stop_pct,
+        trailing_mode: rules.trailingMode ?? dayLimits.trailing_mode,
+      };
+      // Read-only scenario overrides for limit analysis. Production settings are not changed.
+      if (rules.maxDailyLossPct != null) {
+        limits.max_daily_loss = round2((openingCapital * Number(rules.maxDailyLossPct)) / 100);
+        limits.max_daily_loss_pct = Number(rules.maxDailyLossPct);
+      }
+      if (rules.riskPerTradePct != null) {
+        limits.risk_per_trade_pct = Number(rules.riskPerTradePct);
+        limits.risk_budget = round2((openingCapital * Number(rules.riskPerTradePct)) / 100);
+      }
+      if (rules.breakevenActivationPct !== undefined) limits.breakeven_activation_pct = rules.breakevenActivationPct;
+      if (rules.allowReentryAfterStop != null) limits.allow_reentry_after_stop = Boolean(rules.allowReentryAfterStop);
+      if (rules.reentryCooldownMinutes != null) limits.reentry_cooldown_minutes = Number(rules.reentryCooldownMinutes);
+      if (rules.qualityMinScore != null) limits.quality_min_score = Number(rules.qualityMinScore);
+      const slipPct = Number(limits.slippage_pct ?? 0.25);
+      const dayTradesStart = trades.length;
+      let tradesToday = 0;
+      let dayPnl = 0;
+      let lastExit = null;
+      let consecutiveLosses = 0;
+      let open = null;
+
+      const closeOpen = (exitPrice, exitReason, exitMs) => {
+        const exitFill = round2(exitPrice * (1 - slipPct / 100));
+        const exitCharges = estimateOptionCharges({ premium: exitFill, quantity: open.qty, side: 'SELL' });
+        const charges = round2(open.entryCharges + exitCharges);
+        const gross = round2((exitFill - open.entry) * open.qty);
+        const net = round2(gross - charges);
+        // Excursion metrics during the actual holding window (descriptive only).
+        const holdCandles = open.contract.candles.filter((c) => c.ts >= open.entryTime && c.ts <= exitMs);
+        let mfe = open.entry;
+        let mae = open.entry;
+        let profitBars = 0;
+        for (const hc of holdCandles) {
+          if (hc.high > mfe) mfe = hc.high;
+          if (hc.low < mae) mae = hc.low;
+          if (hc.close > open.entry) profitBars += 1;
+        }
+        const mfeUp = mfe - open.entry;
+        const capturePct = exitFill > open.entry
+          ? (mfeUp > 0 ? round2(((exitFill - open.entry) / mfeUp) * 100) : null)
+          : 0;
+        const trade = {
+          day, symbol: open.symbol, side: open.side,
+          entry_time: new Date(open.entryTime).toISOString(), exit_time: new Date(exitMs).toISOString(),
+          entry: round2(open.entry), exit: exitFill, qty: open.qty,
+          initial_stop: round2(open.initialStop), trail: open.trail == null ? null : round2(open.trail),
+          highest: round2(open.highest), target: round2(open.target),
+          exit_reason: exitReason, charges, net_pnl: net,
+          holding_min: Math.round((exitMs - open.entryTime) / 60000),
+          condition: open.condition, quality: open.quality, guard: open.guard ?? null,
+          mfe: round2(mfe), mae: round2(mae),
+          mfe_pct: round2((mfeUp / open.entry) * 100),
+          mae_pct: round2(((open.entry - mae) / open.entry) * 100),
+          capture_pct: capturePct,
+          time_in_profit_pct: holdCandles.length ? round2((profitBars / holdCandles.length) * 100) : null,
+        };
+        trades.push(trade);
+        if (verbose) console.log('TRADE', JSON.stringify(trade));
+        dayPnl = round2(dayPnl + net);
+        lastExit = { ms: exitMs, reason: exitReason };
+        consecutiveLosses = net < 0 ? consecutiveLosses + 1 : 0;
+        open = null;
+      };
+
+      for (let mins = 9 * 60 + 20; mins <= 15 * 60 + 30; mins += 5) {
+        const t = utcForIst(day, mins);
+        const priorTs = t - 5 * 60000;
+        const nowDate = new Date(t);
+
+        if (open) {
+          const candle = open.contract.byTs.get(priorTs);
+          if (candle) {
+            const history = sliceUpTo(open.contract.candles, priorTs, 80);
+            const optionIndicators = history.length ? computeIndicatorSet(history) : null;
+            let atrPrev = null;
+            if (history.length > 1) {
+              const series = atrSeries(history.slice(0, -1), 14);
+              atrPrev = series[series.length - 1] ?? null;
+            }
+            let niftyLive = null;
+            const niftyCandles = sliceUpTo(spotCandles, priorTs, 200);
+            if (niftyCandles.length >= config.niftyCandleLookback) {
+              niftyLive = analyzeUnderlying(niftyCandles, { requiredLookback: config.niftyCandleLookback, now: nowDate });
+            }
+            const effStop = Math.max(open.initialStop, open.trail ?? 0);
+            let exitPrice = null;
+            let exitReason = null;
+            const closeConfirm = Boolean(rules.closeConfirmStops);
+            // Stop / trailing stop (highest priority). Optional close confirmation
+            // only exits when the candle closes beyond the stop.
+            if (candle.low <= effStop && (!closeConfirm || candle.close <= effStop)) {
+              exitPrice = closeConfirm ? candle.close : Math.min(effStop, candle.open);
+              const isBreakeven = open.trail != null && open.trail > open.initialStop && open.trail <= open.entry;
+              const isTrailing = !isBreakeven && open.trail != null && open.trail >= open.initialStop;
+              exitReason = isBreakeven ? 'BREAKEVEN_STOP' : (isTrailing ? 'TRAILING_STOP' : 'STOP_LOSS');
+            }
+            if (exitPrice == null && candle.high >= open.target) { exitPrice = open.target; exitReason = 'TARGET'; }
+            if (exitPrice == null && limits.max_holding_minutes != null && (t - open.entryTime) / 60000 >= Number(limits.max_holding_minutes)) {
+              exitPrice = candle.close; exitReason = 'MAX_HOLDING_DURATION';
+            }
+            if (exitPrice == null && istMinutes(t) >= hhmm(limits.eod_exit_time || '15:05')) {
+              exitPrice = candle.close; exitReason = 'EOD_EXIT';
+            }
+            const trendMode = rules.trendExit ?? 'current';
+            if (exitPrice == null && trendMode !== 'off' && niftyLive && niftyLive.status === 'READY' && niftyLive.indicators) {
+              const ind = niftyLive.indicators;
+              const against = (open.side === 'CE' && niftyLive.direction === 'bearish') || (open.side === 'PE' && niftyLive.direction === 'bullish');
+              const supertrendAgainst = ind.supertrend_direction === (open.side === 'CE' ? -1 : 1);
+              const emaAgainst = ind.ema7 != null && ind.ema21 != null
+                && (open.side === 'CE' ? ind.ema7 < ind.ema21 : ind.ema7 > ind.ema21);
+              if (trendMode === 'current' && against && supertrendAgainst) {
+                exitPrice = candle.close; exitReason = 'UNDERLYING_TREND_REVERSAL';
+              } else if (trendMode === 'ema' && emaAgainst) {
+                exitPrice = candle.close; exitReason = 'EMA_TREND_REVERSAL';
+              } else if (trendMode === 'direction' && against) {
+                exitPrice = candle.close; exitReason = 'UNDERLYING_TREND_REVERSAL';
+              }
+            }
+            const momThreshold = rules.momentumExitThreshold === undefined ? -3 : rules.momentumExitThreshold;
+            const premiumMomentum = optionIndicators?.premium_momentum_5_pct ?? null;
+            if (exitPrice == null && momThreshold != null && premiumMomentum != null && premiumMomentum <= momThreshold) {
+              exitPrice = candle.close; exitReason = 'OPTION_MOMENTUM_DETERIORATION';
+            }
+            const atrNow = optionIndicators?.atr14 ?? null;
+            if (exitPrice == null && rules.volExit !== false && atrNow != null && atrPrev != null && atrPrev > 0 && atrNow < atrPrev * 0.65 && candle.close <= open.entry) {
+              exitPrice = candle.close; exitReason = 'VOLATILITY_CONTRACTION';
+            }
+            if (exitPrice != null) { closeOpen(exitPrice, exitReason, t); continue; }
+            open.highest = Math.max(open.highest, candle.high);
+            if (rules.trailEnabled !== false) {
+              const nextStop = computeTrailingStop({
+                mode: limits.trailing_mode || 'fixed_pct',
+                entry: open.entry, initialStop: open.initialStop, highest: open.highest, currentStop: open.trail,
+                activationPrice: open.activation,
+                trailActivationPct: limits.trail_activation_pct,
+                breakevenActivationPct: limits.breakeven_activation_pct ?? null,
+                breakevenPrice: open.entry,
+                trailingStopPct: limits.trailing_stop_pct,
+                atr: atrNow,
+                atrMultiplier: limits.trailing_vol_multiplier ?? 2,
+              });
+              if (nextStop.changed && nextStop.stop != null && (open.trail == null || nextStop.stop > open.trail)) open.trail = nextStop.stop;
+            }
+          }
+          continue;
+        }
+
+        // Entry gate: the same checks as evaluateEntryGate for paper mode.
+        const session = canEnterNewTrade(nowDate);
+        if (!session.allowed) { blocked.gate += 1; continue; }
+        if (rules.noEntryBeforeMin != null && istMinutes(t) < Number(rules.noEntryBeforeMin)) { blocked.gate += 1; continue; }
+        if (consecutiveLosses >= Number(limits.max_consecutive_losses ?? 5)) { blocked.gate += 1; continue; }
+        if (tradesToday >= Number(limits.max_trades_per_day)) { blocked.gate += 1; continue; }
+        if (Number(limits.max_daily_loss) > 0 && dayPnl <= -Number(limits.max_daily_loss)) { blocked.gate += 1; continue; }
+        if (lastExit && isStopLike(lastExit.reason)) {
+          if (!limits.allow_reentry_after_stop) { blocked.gate += 1; continue; }
+          const elapsed = (t - lastExit.ms) / 60000;
+          if (elapsed >= 0 && elapsed < Number(limits.reentry_cooldown_minutes ?? 0)) { blocked.gate += 1; continue; }
+        }
+
+        const niftyCandles = sliceUpTo(spotCandles, priorTs, 200);
+        if (niftyCandles.length < config.niftyCandleLookback) continue;
+        const niftyAnalysis = analyzeUnderlying(niftyCandles, { requiredLookback: config.niftyCandleLookback, now: nowDate });
+        const lastSpot = niftyCandles[niftyCandles.length - 1];
+        const nextSpot = spotByTs.get(t);
+        const spot = nextSpot ? nextSpot.open : lastSpot.close;
+
+        const dataSource = {
+          getCandles: async (token) => {
+            const c = contractByToken.get(String(token));
+            return c ? sliceUpTo(c.candles, priorTs, 200) : [];
+          },
+          getQuote: async (token) => {
+            const c = contractByToken.get(String(token));
+            if (!c) return { quote: null, freshness: { status: 'MISSING', ageSeconds: null } };
+            const nextCandle = c.byTs.get(t);
+            const prevCandle = sliceUpTo(c.candles, priorTs, 1)[0] ?? null;
+            if (!nextCandle && !prevCandle) return { quote: null, freshness: { status: 'MISSING', ageSeconds: null } };
+            const px = nextCandle ? nextCandle.open : prevCandle.close;
+            return {
+              quote: {
+                ltp: px, bid: px, ask: px,
+                volume: prevCandle?.volume ?? nextCandle?.volume ?? 0,
+                openInterest: prevCandle?.open_interest ?? nextCandle?.open_interest ?? 0,
+                changeInOpenInterest: 0,
+                exchangeTimestamp: new Date(t).toISOString(),
+                impliedVolatility: null, delta: null, gamma: null, theta: null, vega: null,
+              },
+              freshness: { status: 'FRESH', ageSeconds: 0 },
+            };
+          },
+        };
+
+        const availableCapital = round2(openingCapital + dayPnl);
+        const remainingDailyLoss = remainingDailyLossBudget({ day_pnl: dayPnl }, limits);
+        const scanArgs = {
+          contracts: dayContracts, expiry, spot, capital: availableCapital,
+          maxCapitalPerTrade: limits.max_capital_per_trade, niftyAnalysis, now: nowDate,
+          riskBlockers: [], riskLimits: limits, remainingDailyLoss, dataSource,
+        };
+        const [ceScan, peScan] = await Promise.all([
+          scanSide({ side: 'CE', ...scanArgs }),
+          scanSide({ side: 'PE', ...scanArgs }),
+        ]);
+        const finalSide = selectFinalSide(ceScan, peScan);
+        const chosenScan = finalSide === 'CE' ? ceScan : finalSide === 'PE' ? peScan : null;
+        const chosenRow = chosenScan?.selection?.analysis_contract ?? null;
+        if (!chosenRow) {
+          blocked.no_contract += 1;
+          const riskScans = [ceScan, peScan].filter((s) => s?.selection?.status === 'NO_ELIGIBLE_CONTRACT'
+            && /exceeds the risk budget/.test(String(s?.selection?.reason || '')));
+          if (riskScans.length) {
+            blocked.risk_budget += 1;
+            if (process.env.REPLAY_RISK_DEBUG) console.log('RISK_BLOCK', day, istTime.format(nowDate), riskScans.map((s) => `${s.side}: ${s.selection.reason}`).join(' | '));
+          }
+          continue;
+        }
+        const ceAnalysis = ceScan.selection?.status === 'SELECTED' ? ceScan.selection.analysis_contract?.analysis ?? null : null;
+        const peAnalysis = peScan.selection?.status === 'SELECTED' ? peScan.selection.analysis_contract?.analysis ?? null : null;
+        const signal = generateSignal({ niftyAnalysis, ceAnalysis, peAnalysis, expiry, now: nowDate });
+        if (signal.final_decision === 'NO_TRADE') { blocked.no_signal += 1; continue; }
+
+        const side = chosenRow.option_type;
+        const chosenCandles = await dataSource.getCandles(chosenRow.instrument_token);
+        const { quote: chosenQuote } = await dataSource.getQuote(chosenRow.instrument_token);
+        const premiumEngine = analyzeOptionPremium({ candles: chosenCandles, quote: chosenQuote, optionType: side, now: nowDate });
+        const marketCondition = classifyMarketCondition({
+          niftyAnalysis, niftyCandles, optionPremium: premiumEngine, premiumCandles: chosenCandles, now: nowDate,
+        });
+        const quality = computeTradeQualityScore({
+          side, niftyAnalysis,
+          optionAnalysis: side === 'CE' ? ceAnalysis : peAnalysis,
+          premiumEngine, marketCondition, weights,
+        });
+        if (quality.total != null && quality.total < Number(limits.quality_min_score ?? 55)) { blocked.quality += 1; continue; }
+        if (rules.blockConditions?.includes(marketCondition.condition)) {
+          blocked.condition += 1;
+          if (verbose) console.log('BLOCKED_BY_CONDITION', day, istTime.format(nowDate), side, chosenRow.symbol, marketCondition.condition, 'q', quality.total);
+          continue;
+        }
+        const entryPremium = Number(chosenScan.selection.premium);
+        // Shadow momentum-divergence check. Compares the live entry premium with
+        // the close of the last completed 5-minute candle. The replay quote is
+        // the next candle open and is always fresh; missing data blocks.
+        let guardData = null;
+        if (rules.momentumGuard || rules.momentumShadow) {
+          const gCandles = await dataSource.getCandles(chosenRow.instrument_token);
+          const gLast = gCandles.length ? gCandles[gCandles.length - 1] : null;
+          const gLastClose = gLast && Number(gLast.close) > 0 ? Number(gLast.close) : null;
+          const gLive = Number(chosenScan.selection.premium);
+          const gValid = Number.isFinite(gLive) && gLive > 0 && gLastClose != null;
+          const gDiv = gValid ? round2(((gLive - gLastClose) / gLastClose) * 100) : null;
+          const gReentry = Boolean(lastExit && isStopLike(lastExit.reason));
+          const gMom = chosenRow.option_momentum_pct ?? chosenRow.analysis?.option_momentum_pct ?? null;
+          const gMomAt = chosenRow.analysis?.last_candle_at ?? gLast?.ts ?? null;
+          guardData = {
+            live_premium: Number.isFinite(gLive) ? gLive : null,
+            last_closed_at: gLast?.ts != null ? new Date(gLast.ts).toISOString() : null,
+            last_closed_close: gLastClose,
+            divergence_pct: gDiv,
+            signal_momentum_pct: gMom == null ? null : round2(gMom),
+            signal_momentum_candle_at: gMomAt == null ? null : new Date(gMomAt).toISOString(),
+            is_reentry_after_stop: gReentry,
+            would_block: {
+              A5: !gValid || gDiv <= -5,
+              B75: !gValid || gDiv <= -7.5,
+              C10: !gValid || gDiv <= -10,
+              D5_reentry: !gValid || (gReentry && gDiv <= -5),
+            },
+          };
+          if (rules.momentumGuard) {
+            const g = rules.momentumGuard;
+            const applies = g.mode === 'all' || gReentry;
+            const fails = !gValid || gDiv <= -Number(g.thresholdPct);
+            if (applies && fails) {
+              blocked.momentum_guard += 1;
+              guardBlocked.push({ day, time: istTime.format(nowDate), symbol: chosenRow.symbol, side, quality: quality.total, condition: marketCondition.condition, ...guardData });
+              if (process.env.REPLAY_GUARD_DEBUG) console.log('GUARD_BLOCK', day, istTime.format(nowDate), side, chosenRow.symbol, JSON.stringify(guardData));
+              continue;
+            }
+          }
+        }
+        const atrVal = chosenRow.analysis?.indicators?.atr14 ?? null;
+        const plan = buildPositionPlan({
+          limits, entryPremium, lotSize: chosenRow.lot_size, mode: 'paper', atr: atrVal, remainingDailyLoss,
+        });
+        if (!plan.ok) { blocked.plan += 1; blocked.risk_budget += 1; continue; }
+        tradesToday += 1;
+        open = {
+          contract: contractByToken.get(String(chosenRow.instrument_token)) ?? chosenRow,
+          symbol: chosenRow.symbol, side, entryTime: t, entry: entryPremium,
+          qty: plan.quantity, initialStop: plan.stop_loss, target: plan.target,
+          activation: plan.trail_activation, trail: null, highest: entryPremium,
+          condition: marketCondition.condition, quality: quality.total, guard: guardData,
+          entryCharges: estimateOptionCharges({ premium: entryPremium, quantity: plan.quantity, side: 'BUY' }),
+        };
+        if (verbose) console.log('ENTRY', day, istTime.format(nowDate), side, chosenRow.symbol, 'at', entryPremium, 'q', quality.total, marketCondition.condition, 'stop', plan.stop_loss);
+      }
+
+      if (open) {
+        const lastCandle = sliceUpTo(open.contract.candles, utcForIst(day, 15 * 60 + 30), 1)[0];
+        closeOpen(lastCandle ? lastCandle.close : open.entry, 'WINDOW_END', lastCandle ? lastCandle.ts : utcForIst(day, 15 * 60 + 30));
+      }
+      if (process.env.REPLAY_DEBUG) {
+        const dm = computeMetrics(trades.slice(dayTradesStart));
+        console.log(`DAY ${day} opening=${openingCapital} expiry=${expiry} contracts=${dayContracts.length} trades=${dm.trades} net=${dm.net_pnl} exits=${JSON.stringify(dm.exit_reasons)}`);
+      }
+    }
+    return { rules: rules.name, metrics: computeMetrics(trades), blocked, trades, guardBlocked };
+  }
+
+  const labMetrics = (res, baseCapital) => {
+    const trades = res.trades;
+    const byDay = new Map();
+    for (const t of trades) byDay.set(t.day, round2((byDay.get(t.day) ?? 0) + t.net_pnl));
+    const dayList = liveDays.map((d) => ({ day: d, pnl: byDay.get(d) ?? 0, traded: byDay.has(d) }));
+    const tradedDays = dayList.filter((d) => d.traded);
+    const losingDays = dayList.filter((d) => d.pnl < 0);
+    let maxConsecTrades = 0; let runT = 0;
+    for (const t of trades) { if (t.net_pnl < 0) { runT += 1; maxConsecTrades = Math.max(maxConsecTrades, runT); } else runT = 0; }
+    let maxConsecDays = 0; let runD = 0;
+    for (const d of dayList) { if (d.pnl < 0) { runD += 1; maxConsecDays = Math.max(maxConsecDays, runD); } else runD = 0; }
+    const mean = (arr) => (arr.length ? round2(arr.reduce((s, v) => s + v, 0) / arr.length) : null);
+    const m = res.metrics;
+    const heldMinutes = trades.reduce((s, t) => s + (t.holding_min ?? 0), 0);
+    const profitMinutes = trades.reduce((s, t) => s + (t.holding_min ?? 0) * ((t.time_in_profit_pct ?? 0) / 100), 0);
+    return {
+      ...m,
+      trading_days: liveDays.length,
+      days_with_trades: tradedDays.length,
+      losing_days: losingDays.length,
+      losing_days_of_traded: tradedDays.length ? round2((tradedDays.filter((d) => d.pnl < 0).length / tradedDays.length) * 100) : null,
+      losing_days_list: losingDays.map((d) => `${d.day}:${d.pnl}`),
+      worst_day: dayList.length ? Math.min(...dayList.map((d) => d.pnl)) : null,
+      max_consecutive_losing_trades: maxConsecTrades,
+      max_consecutive_losing_days: maxConsecDays,
+      risk_budget_blocks: res.blocked.risk_budget,
+      return_on_capital_pct: round2((m.net_pnl / baseCapital) * 100),
+      net_over_max_dd: m.max_drawdown > 0 ? round2(m.net_pnl / m.max_drawdown) : null,
+      avg_mfe_pct: mean(trades.map((t) => t.mfe_pct)),
+      avg_mae_pct: mean(trades.map((t) => t.mae_pct)),
+      avg_capture_of_mfe_pct: mean(trades.filter((t) => t.capture_pct != null).map((t) => t.capture_pct)),
+      avg_loss_vs_mae_pct: mean(trades.filter((t) => t.net_pnl < 0 && t.mae_pct > 0).map((t) => (t.mae_pct > 0 ? round2((((t.entry - t.exit) / t.entry) * 100 / t.mae_pct) * 100) : null))),
+      time_in_profit_pct: heldMinutes > 0 ? round2((profitMinutes / heldMinutes) * 100) : null,
+      day_pnls: dayList,
+    };
+  };
+  const labOnly = process.env.LAB_ONLY ? process.env.LAB_ONLY.split(',').map((s) => s.trim().toLowerCase()) : null;
+  const labSelected = (label) => !labOnly || labOnly.some((part) => label.toLowerCase().includes(part));
+
+  if (process.argv.includes('--risk-matrix')) {
+    // Read-only limit analysis: 3 daily-loss limits x 3 per-trade risk limits.
+    // No production setting is changed.
+    const baseCapital = Number(saved.capital) > 0 ? Number(saved.capital) : CAPITAL;
+    const only = process.env.REPLAY_MATRIX ? process.env.REPLAY_MATRIX.split(',').map((s) => s.trim()) : null;
+    const combos = [];
+    for (const dailyPct of [10, 12, 15]) {
+      for (const riskPct of [6, 7, 8]) {
+        if (only && !only.includes(`${dailyPct}:${riskPct}`)) continue;
+        combos.push({ name: `daily ${dailyPct}% / risk ${riskPct}%`, maxDailyLossPct: dailyPct, riskPerTradePct: riskPct });
+      }
+    }
+    const extend = (res) => {
+      const trades = res.trades;
+      const byDay = new Map();
+      for (const t of trades) byDay.set(t.day, round2((byDay.get(t.day) ?? 0) + t.net_pnl));
+      const dayList = liveDays.map((d) => ({ day: d, pnl: byDay.get(d) ?? 0, traded: byDay.has(d) }));
+      const losingDays = dayList.filter((d) => d.pnl < 0);
+      let maxConsecTrades = 0; let runT = 0;
+      for (const t of trades) { if (t.net_pnl < 0) { runT += 1; maxConsecTrades = Math.max(maxConsecTrades, runT); } else runT = 0; }
+      let maxConsecDays = 0; let runD = 0;
+      for (const d of dayList) { if (d.pnl < 0) { runD += 1; maxConsecDays = Math.max(maxConsecDays, runD); } else runD = 0; }
+      const m = res.metrics;
+      return {
+        ...m,
+        trading_days: liveDays.length,
+        days_with_trades: dayList.filter((d) => d.traded).length,
+        losing_days: losingDays.length,
+        losing_day_pct: dayList.length ? round2((losingDays.length / dayList.length) * 100) : null,
+        losing_days_list: losingDays.map((d) => `${d.day}:${d.pnl}`),
+        max_consecutive_losing_trades: maxConsecTrades,
+        max_consecutive_losing_days: maxConsecDays,
+        risk_budget_blocks: res.blocked.risk_budget,
+        return_on_capital_pct: round2((m.net_pnl / baseCapital) * 100),
+        net_over_max_dd: m.max_drawdown > 0 ? round2(m.net_pnl / m.max_drawdown) : null,
+        day_pnls: dayList,
+      };
+    };
+    console.log('\n=== RISK LIMIT MATRIX (paper replay, read-only) ===');
+    console.log(`days=${liveDays.join(', ')} opening_capital=${baseCapital}`);
+    const matrix = [];
+    for (const combo of combos) {
+      const started = Date.now();
+      const res = await runLiveGateScenario(combo);
+      const m = extend(res);
+      matrix.push({ combo, metrics: m, trades: res.trades });
+      console.log(`\n${combo.name} (${((Date.now() - started) / 1000).toFixed(1)}s)`);
+      console.log(`MATRIX_JSON ${JSON.stringify({ scenario: combo.name, ...m, trades: res.trades.map((t) => ({ day: t.day, entry_time: istTime.format(new Date(t.entry_time)), symbol: t.symbol, side: t.side, entry: t.entry, exit: t.exit, exit_reason: t.exit_reason, net_pnl: t.net_pnl, qty: t.qty })) })}`);
+    }
+    await closePool();
+    process.exit(0);
+  }
+
+  if (process.argv.includes('--exit-lab') || process.argv.includes('--entry-filters')) {
+    // Read-only exit / entry-filter lab. Entry gate and risk limits stay on
+    // the saved live values. Production settings are not changed.
+    const baseCapital = Number(saved.capital) > 0 ? Number(saved.capital) : CAPITAL;
+    const exitVariants = [
+      ['A baseline (live rules)', {}],
+      ['A1 no breakeven', { breakevenActivationPct: null }],
+      ['B1 activation 15%', { trailActivationPct: 15 }],
+      ['B2 activation 20%', { trailActivationPct: 20 }],
+      ['C1 ratchet 30%', { trailingStopPct: 30 }],
+      ['C2 ratchet 40%', { trailingStopPct: 40 }],
+      ['C3 ratchet 50%', { trailingStopPct: 50 }],
+      ['C4 fixed trail 25%', { trailingMode: 'fixed_pct', trailingStopPct: 25 }],
+      ['E trend+EMA+momentum exit only (no trail/BE)', { trailEnabled: false, breakevenActivationPct: null }],
+      ['E2 EMA7/21 cross exit only (no trail/BE/momentum)', { trailEnabled: false, breakevenActivationPct: null, trendExit: 'ema', momentumExitThreshold: null }],
+      ['F wide trail (act15 ratchet40, no BE) + trend', { trailActivationPct: 15, trailingStopPct: 40, breakevenActivationPct: null }],
+      ['F2 wide trail (act15 ratchet40, no BE) + trend, no momentum exit', { trailActivationPct: 15, trailingStopPct: 40, breakevenActivationPct: null, momentumExitThreshold: null }],
+      ['A2 close-confirm stops (no intrabar exits)', { closeConfirmStops: true }],
+    ];
+    const entryFilters = [
+      ['baseline', {}],
+      ['block HIGH_VOLATILITY entries', { blockConditions: ['HIGH_VOLATILITY'] }],
+      ['no re-entry after stop', { allowReentryAfterStop: false }],
+      ['cooldown 15 min after stop', { reentryCooldownMinutes: 15 }],
+      ['no entry before 10:15', { noEntryBeforeMin: 10 * 60 + 15 }],
+      ['quality min 65', { qualityMinScore: 65 }],
+      ['block HIGH_VOLATILITY + no re-entry after stop', { blockConditions: ['HIGH_VOLATILITY'], allowReentryAfterStop: false }],
+    ];
+    const runExitLab = process.argv.includes('--exit-lab');
+    const list = runExitLab ? exitVariants : entryFilters;
+    console.log(`\n=== ${runExitLab ? 'EXIT LAB' : 'ENTRY FILTER LAB'} (paper replay, read-only) ===`);
+    console.log(`days=${liveDays.join(', ')} opening_capital=${baseCapital}`);
+    for (const [label, overrides] of list) {
+      if (!labSelected(label)) continue;
+      const started = Date.now();
+      const res = await runLiveGateScenario({ name: label, ...overrides });
+      const m = labMetrics(res, baseCapital);
+      console.log(`\n${label} (${((Date.now() - started) / 1000).toFixed(1)}s)`);
+      console.log(`${runExitLab ? 'EXIT_JSON' : 'FILTER_JSON'} ${JSON.stringify({ scenario: label, ...m, trades: res.trades.map((t) => ({ day: t.day, entry_time: istTime.format(new Date(t.entry_time)), exit_time: istTime.format(new Date(t.exit_time)), symbol: t.symbol, side: t.side, entry: t.entry, exit: t.exit, exit_reason: t.exit_reason, net_pnl: t.net_pnl, qty: t.qty, holding_min: t.holding_min, mfe_pct: t.mfe_pct, mae_pct: t.mae_pct, capture_pct: t.capture_pct, time_in_profit_pct: t.time_in_profit_pct, condition: t.condition })) })}`);
+    }
+    await closePool();
+    process.exit(0);
+  }
+
+  if (process.argv.includes('--momentum-guard')) {
+    // Read-only test of the stale-momentum guard. Entry/exit rules and limits
+    // stay on the saved live values. No production setting is changed.
+    const baseCapital = Number(saved.capital) > 0 ? Number(saved.capital) : CAPITAL;
+    const guardScenarios = [
+      ['baseline (shadow only)', { momentumShadow: true }],
+      ['Guard A: live 5% below last closed candle (all)', { momentumGuard: { thresholdPct: 5, mode: 'all' } }],
+      ['Guard B: live 7.5% below last closed candle (all)', { momentumGuard: { thresholdPct: 7.5, mode: 'all' } }],
+      ['Guard C: live 10% below last closed candle (all)', { momentumGuard: { thresholdPct: 10, mode: 'all' } }],
+      ['Guard D: 5% on re-entry after stop only', { momentumGuard: { thresholdPct: 5, mode: 'reentry' } }],
+    ];
+    console.log('\n=== MOMENTUM DIVERGENCE GUARD LAB (paper replay, read-only) ===');
+    console.log(`days=${liveDays.join(', ')} opening_capital=${baseCapital}`);
+    for (const [label, overrides] of guardScenarios) {
+      if (!labSelected(label)) continue;
+      const started = Date.now();
+      const res = await runLiveGateScenario({ name: label, ...overrides });
+      const m = labMetrics(res, baseCapital);
+      console.log(`\n${label} (${((Date.now() - started) / 1000).toFixed(1)}s)`);
+      console.log(`GUARD_JSON ${JSON.stringify({ scenario: label, guard_blocks: res.blocked.momentum_guard, guard_blocked: res.guardBlocked ?? [], ...m, trades: res.trades.map((t) => ({ day: t.day, entry_time: istTime.format(new Date(t.entry_time)), symbol: t.symbol, side: t.side, entry: t.entry, exit: t.exit, exit_reason: t.exit_reason, net_pnl: t.net_pnl, guard: t.guard ?? null })) })}`);
+    }
+    await closePool();
+    process.exit(0);
+  }
+
+  const scenarios = [
+    ['baseline (same gate as live agent)', { name: 'baseline' }],
+    ['block SUDDEN_REVERSAL', { name: 'block SUDDEN_REVERSAL', blockConditions: ['SUDDEN_REVERSAL'] }],
+    ['block SUDDEN_REVERSAL + SIDEWAYS', { name: 'block SUDDEN_REVERSAL + SIDEWAYS', blockConditions: ['SUDDEN_REVERSAL', 'SIDEWAYS'] }],
+    ['block SIDEWAYS', { name: 'block SIDEWAYS', blockConditions: ['SIDEWAYS'] }],
+    ['trail 15%', { name: 'trail 15%', trailingStopPct: 15 }],
+    ['trail 20%', { name: 'trail 20%', trailingStopPct: 20 }],
+    ['trail activation 8%', { name: 'trail activation 8%', trailActivationPct: 8 }],
+    ['trail 15% + activation 8%', { name: 'trail 15% + activation 8%', trailingStopPct: 15, trailActivationPct: 8 }],
+  ];
+  if (process.env.REPLAY_ONLY_BASE) scenarios.splice(1);
+
+  console.log('\n=== POST-MARKET REPLAY: LIVE AGENT GATE + QUALITY SCORE ===');
+  console.log(`capital=${saved.capital} risk=${saved.risk_per_trade_pct}% trades/day=${saved.max_trades_per_day} stop=${saved.stop_loss_pct}% target=${saved.target_pct}% trail=${saved.trailing_mode} ${saved.trailing_stop_pct}% act=${saved.trail_activation_pct}% breakeven=${saved.breakeven_activation_pct}%`);
+  console.log(`days=${liveDays.join(', ')}`);
+  let baseline = null;
+  const scenarioResults = [];
+  for (const [label, rules] of scenarios) {
+    const started = Date.now();
+    const res = await runLiveGateScenario(rules);
+    const m = res.metrics;
+    if (!baseline) baseline = res;
+    scenarioResults.push({ key: rules.name, label, metrics: m, blocked: res.blocked });
+    console.log(`${label.padEnd(38)} trades=${String(m.trades).padStart(2)} wins=${String(m.wins).padStart(2)} win%=${(m.win_rate_pct == null ? '-' : m.win_rate_pct.toFixed(2)).padStart(6)} net=${String(m.net_pnl).padStart(9)} pf=${String(m.profit_factor ?? '-').padStart(4)} dd=${String(m.max_drawdown).padStart(8)} cond_blocks=${res.blocked.condition} quality_blocks=${res.blocked.quality} (${((Date.now() - started) / 1000).toFixed(1)}s)`);
+  }
+
+  const sameTrade = (t, a) => t.day === a.day && t.symbol === a.symbol
+    && Math.abs(new Date(t.entry_time).getTime() - new Date(`${a.day}T${a.t}:00+05:30`).getTime()) <= 15 * 60000;
+  console.log('\n=== BASELINE VS ACTUAL PAPER TRADES ===');
+  for (const a of actualTrades) {
+    const match = baseline.trades.find((t) => sameTrade(t, a));
+    console.log(`${a.day} ${a.t} actual ${a.option_type} ${a.symbol} net=${a.net_pnl} cond=${a.cond ?? '-'} | replay ${match ? `${istTime.format(new Date(match.entry_time))} ${match.side} ${match.symbol} net=${match.net_pnl} cond=${match.condition}` : 'NO MATCH'}`);
+  }
+  const matched = actualTrades.filter((a) => baseline.trades.some((t) => sameTrade(t, a))).length;
+  const extras = baseline.trades.filter((t) => !actualTrades.some((a) => sameTrade(t, a)));
+  console.log(`actual=${actualTrades.length} matched=${matched} replay_trades=${baseline.trades.length}`);
+  for (const t of extras) console.log(`EXTRA ${t.day} ${istTime.format(new Date(t.entry_time))} ${t.side} ${t.symbol} net=${t.net_pnl} cond=${t.condition} q=${t.quality} reason=${t.exit_reason}`);
+
+  if (saveResults) {
+    const { savePostMarketBacktestResults } = await import('../services/analysis/postMarket.service.js');
+    const savedReport = await savePostMarketBacktestResults({
+      day: targetDay,
+      mode: 'paper',
+      scenarioResults,
+      actor: 'rule-backtest',
+      meta: {
+        replay_days: liveDays,
+        actual_paper_trades: actualTrades.length,
+        matched_paper_trades: matched,
+        quote_approximation: 'Live quotes and bid/ask are not stored. Replay quotes use the next 5-minute candle open (or the last close), with fresh liquidity fields from the last completed candle.',
+        exit_approximation: 'Exits are simulated on 5-minute candle highs/lows with the exit rules used by exitIntelligence.',
+      },
+    });
+    const passed = savedReport.recommendations.filter((item) => item.passed).length;
+    console.log(`\nSaved read-only backtest results to the ${targetDay} paper post-market report: ${passed}/${savedReport.recommendations.length} recommendation(s) passed. No strategy, risk or config change was applied.`);
   }
 }
 

@@ -86,6 +86,10 @@ export const api = {
   health: () => request('/system/health'),
   guards: () => request('/system/guards'),
   schedulerStatus: () => request('/system/scheduler'),
+  dbBackup: () => request('/system/db-backup', { method: 'POST', timeoutMs: 120000 }),
+  dbBackups: () => request('/system/db-backups'),
+  dbRestore: (body) => request('/system/db-restore', { method: 'POST', body, timeoutMs: 300000 }),
+  dbRestoreStatus: () => request('/system/db-restore/status'),
   systemAi: () => request('/system/ai'),
   setAiPreference: (model) => request('/system/ai/preference', { method: 'PUT', body: { model } }),
   dashboard: () => request('/dashboard/summary'),
@@ -166,6 +170,27 @@ export const api = {
     request(`/reports/summary?period=${period}&mode=${mode}`),
   reportCsvUrl: (period = 'daily', mode = 'paper') =>
     `${API_BASE}/reports/export.csv?period=${period}&mode=${mode}`,
+
+  postMarketReports: (mode = 'paper') =>
+    request(`/post-market/reports?mode=${encodeURIComponent(mode)}`),
+  postMarketReport: (day, mode = 'paper') =>
+    request(`/post-market/reports/${encodeURIComponent(day)}?mode=${encodeURIComponent(mode)}`),
+  postMarketStatus: (day, mode = 'paper') =>
+    request(`/post-market/status?day=${encodeURIComponent(day)}&mode=${encodeURIComponent(mode)}`),
+  runPostMarketAnalysis: (day, mode = 'paper') =>
+    request('/post-market/run', { method: 'POST', body: { day, mode }, timeoutMs: 270_000 }),
+
+  strategyState: () => request('/strategy/state'),
+  strategyVersion: (id) => request(`/strategy/versions/${id}`),
+  createStrategyVersion: (body) => request('/strategy/versions', { method: 'POST', body }),
+  assignStrategyPaperTest: (id, body = {}) =>
+    request(`/strategy/versions/${id}/paper-test`, { method: 'POST', body }),
+  clearStrategyPaperTest: (body = {}) =>
+    request('/strategy/paper-test/clear', { method: 'POST', body }),
+  validateStrategyVersion: (id) => request(`/strategy/versions/${id}/validate`, { method: 'POST' }),
+  promoteStrategyVersion: (id, body) =>
+    request(`/strategy/versions/${id}/promote`, { method: 'POST', body }),
+  rollbackStrategyVersion: (body) => request('/strategy/rollback', { method: 'POST', body }),
 
   backtestRuns: () => request('/backtest/runs'),
   runBacktest: (body) => request('/backtest/run', { method: 'POST', body }),

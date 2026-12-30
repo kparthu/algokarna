@@ -4,6 +4,7 @@ import { one, query, transaction } from '../db.js';
 import { sha256, randomToken, safeEqual } from '../lib/crypto.js';
 import { istParts, nextIstMidnight } from '../lib/time.js';
 import { audit, logEvent } from './audit.service.js';
+import { isMaintenanceLocked } from './maintenance.service.js';
 
 // In-memory login throttle (per source IP).
 const attempts = new Map();
@@ -126,7 +127,9 @@ export async function resolveSession(req) {
     [sha256(token)],
   );
   if (!row) return null;
-  await query(`UPDATE sessions SET last_seen_at = now() WHERE id = $1`, [row.id]);
+  if (!isMaintenanceLocked()) {
+    await query(`UPDATE sessions SET last_seen_at = now() WHERE id = $1`, [row.id]);
+  }
   return row;
 }
 

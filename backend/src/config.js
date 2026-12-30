@@ -119,6 +119,8 @@ export const config = {
   agentAutostart: bool(env.KARNA_AGENT_AUTOSTART, true),
   schedulerTickMs: num(env.KARNA_SCHEDULER_TICK_SECONDS, 5) * 1000,
   agentCycleMs: num(env.KARNA_AGENT_CYCLE_SECONDS, 30) * 1000,
+  postMarketAuto: bool(env.KARNA_POST_MARKET_AUTORUN, true),
+  postMarketAutoTime: env.KARNA_POST_MARKET_AUTO_TIME || '15:45',
 };
 
 export function assertSafeConfig() {

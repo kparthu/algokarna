@@ -8,7 +8,13 @@ import { getLatestQuoteWithFreshness } from '../market/tick.service.js';
 import { angelFeed } from '../broker/angel.feed.js';
 import { brokerStatus } from '../broker/broker.service.js';
 import { analyzeUnderlying } from '../analysis/regime.service.js';
+import { buildMomentumGuardSnapshotSafe, recordMomentumGuardShadow } from '../analysis/shadowMomentumGuard.service.js';
+import {
+  resolveStrategyRuntime, applyStrategyToLimits, selectionOverridesFromDefinition, exitConfigForStrategy,
+} from '../strategy/strategyVersion.service.js';
+import { evaluateStrategyEntryGuard, evaluateEntryGateOutcome } from '../strategy/strategyEntry.service.js';
 import { generateSignal } from '../analysis/signal.service.js';
+import { normalizeStrategyId, BASELINE_STRATEGY_ID } from '../strategy/strategyRegistry.service.js';
 import { scanSide, selectFinalSide, buildRejectionReasonList } from '../analysis/selection.service.js';
 import { analyzeOptionPremium, classifyMarketCondition } from '../analysis/marketAnalysis.service.js';
 import { computeTradeQualityScore, getQualityWeights } from '../analysis/qualityScore.service.js';
@@ -98,6 +104,11 @@ export async function analyseMarket({ now = new Date(), capital = null } = {}) {
   const mode = await getMode();
   const openPositions = await getOpenPositions(mode);
   const gate = await evaluateEntryGate({ mode, now, openPositions: openPositions.length });
+  // One shared strategy engine: resolve the version for this mode (PAPER may run
+  // a test candidate) and overlay its parameters on the mode's risk limits.
+  const strategy = await resolveStrategyRuntime(mode);
+  const strategyId = normalizeStrategyId(strategy.strategy_id);
+  const strategyLimits = applyStrategyToLimits(gate.limits, strategy.definition);
   const deployed = openPositions.reduce((sum, position) => sum + Number(position.entry_price) * Number(position.quantity), 0);
   const availableCapital = capital == null
     ? Math.max(0, Number(gate.state.available_capital ?? (Number(gate.state.equity ?? gate.limits.capital) - deployed)))
@@ -121,8 +132,12 @@ export async function analyseMarket({ now = new Date(), capital = null } = {}) {
     niftyAnalysis,
     now,
     riskBlockers,
-    riskLimits: gate.limits,
+    riskLimits: strategyLimits,
     remainingDailyLoss,
+    optionLimits: selectionOverridesFromDefinition(strategy.definition),
+    minTechnicalScore: strategy.definition.entry.min_technical_score,
+    neutralMinTechnicalScore: strategy.definition.entry.neutral_min_technical_score,
+    strategyId,
   };
   const [ceScan, peScan] = await Promise.all([
     scanSide({ side: 'CE', contracts, ...scanArgs }),
@@ -132,11 +147,22 @@ export async function analyseMarket({ now = new Date(), capital = null } = {}) {
   const peReady = peScan.selection?.status === 'SELECTED' ? peScan.selection.analysis_contract ?? null : null;
   const ceFinalScan = { ...ceScan, analysis_contract: ceReady };
   const peFinalScan = { ...peScan, analysis_contract: peReady };
-  const finalSide = selectFinalSide(ceFinalScan, peFinalScan);
-  const chosen = finalSide === 'CE' ? ceFinalScan : finalSide === 'PE' ? peFinalScan : null;
   const ceAnalysis = ceReady?.analysis ?? null;
   const peAnalysis = peReady?.analysis ?? null;
-  const signal = generateSignal({ niftyAnalysis, ceAnalysis, peAnalysis, expiry, now });
+  const signal = generateSignal({
+    niftyAnalysis, ceAnalysis, peAnalysis, expiry, now,
+    minTechnicalScore: strategy.definition.entry.min_technical_score,
+    neutralMinTechnicalScore: strategy.definition.entry.neutral_min_technical_score,
+    strategyId,
+    ceStrategySignal: ceFinalScan.selection?.premium_momentum_strategy ?? null,
+    peStrategySignal: peFinalScan.selection?.premium_momentum_strategy ?? null,
+  });
+  // Baseline keeps the existing selection framework. The additional strategy
+  // uses the side chosen by the shared signal engine from its own conditions.
+  const finalSide = strategyId === BASELINE_STRATEGY_ID
+    ? selectFinalSide(ceFinalScan, peFinalScan)
+    : (signal.selected_side ?? null);
+  const chosen = finalSide === 'CE' ? ceFinalScan : finalSide === 'PE' ? peFinalScan : null;
 
   // Separated intelligence engines: option premium engine (selected contract
   // only), market condition engine and weighted trade-quality score. Market
@@ -321,6 +347,22 @@ export async function analyseMarket({ now = new Date(), capital = null } = {}) {
     calculated_at: new Date(now).toISOString(),
   };
 
+  scanner.strategy = {
+    version_id: strategy.version_id,
+    version: strategy.version,
+    name: strategy.name,
+    scope: strategy.scope,
+    definition_hash: strategy.definition_hash,
+    active_version: strategy.active_version,
+    paper_candidate_version: strategy.paper_candidate_version,
+    momentum_guard: strategy.definition.entry.momentum_guard,
+    strategy_id: strategyId,
+    strategy_name: strategy.strategy_name,
+    ...(strategyId === BASELINE_STRATEGY_ID ? {} : {
+      strategy_settings: strategy.strategy_info?.settings ?? null,
+      strategy_conditions: signal.strategy_conditions ?? null,
+    }),
+  };
   scanner.mode = mode;
   const modeAtEnd = await getMode();
   if (modeAtEnd === mode) {
@@ -333,7 +375,7 @@ export async function analyseMarket({ now = new Date(), capital = null } = {}) {
   state.lastAnalysis = niftyAnalysis;
   state.lastSignal = signal;
   const withQuotes = { CE: ceFinalScan, PE: peFinalScan };
-  return { niftyAnalysis, ceScan: withQuotes.CE, peScan: withQuotes.PE, signal, scanner, chosen, spotInstrument, expiry, contracts: withQuotes, spot, spotLive, now, premiumEngine, marketCondition, tradeQuality };
+  return { niftyAnalysis, ceScan: withQuotes.CE, peScan: withQuotes.PE, signal, scanner, chosen, spotInstrument, expiry, contracts: withQuotes, spot, spotLive, now, premiumEngine, marketCondition, tradeQuality, strategy };
 }
 
 async function livePcr(contracts, now) {
@@ -388,13 +430,16 @@ export async function runCycle({ execute = true, source = 'scheduler', now = new
     const mode = await getMode();
     const enabled = await getAgentEnabled();
     const analysis = await analyseMarket({ now });
-    const { signal, scanner, chosen } = analysis;
+    const { signal, scanner, chosen, strategy } = analysis;
+    const strategyId = normalizeStrategyId(strategy.strategy_id);
     const openPositions = await getOpenPositions(mode);
     const gate = await evaluateEntryGate({ mode, now, openPositions: openPositions.length });
+    const effectiveLimits = applyStrategyToLimits(gate.limits, strategy.definition);
     const liveArmed = await getLiveArmed();
     const liveAllowed = config.liveTradingEnabled && liveArmed;
     const reasons = [];
     let plan = null;
+    let guardResult = null;
     let decisionStatus = 'blocked';
     let decision = signal.final_decision;
     let qualityOk = true;
@@ -408,37 +453,42 @@ export async function runCycle({ execute = true, source = 'scheduler', now = new
       }
     } else {
       const contractRow = chosen?.selection?.analysis_contract ?? null;
+      let planOk = false;
+      let planReason = null;
       if (!contractRow) {
-        reasons.push('Selected contract details are unavailable.');
+        planReason = 'Selected contract details are unavailable.';
       } else {
         const atrValue = contractRow.analysis?.indicators?.atr14 ?? contractRow.indicators?.atr14 ?? null;
         plan = buildPositionPlan({
-          limits: gate.limits,
+          limits: effectiveLimits,
           entryPremium: chosen.selection.premium,
           lotSize: contractRow.lot_size,
           mode,
           atr: atrValue,
           remainingDailyLoss: remainingDailyLossBudget(gate.daily_pnl, gate.limits),
         });
-        if (!plan.ok) reasons.push(plan.reason);
+        planOk = Boolean(plan.ok);
+        planReason = plan.ok ? null : plan.reason;
       }
-      if (!gate.allowed) reasons.push(...gate.reasons);
-      if (mode === 'live' && !liveAllowed) reasons.push('Live execution is not armed or disabled by configuration.');
-      if (openPositions.length) reasons.push('A position is already open; only one trade is allowed at a time.');
-      // Quality score is an entry-quality check only. It can block a trade, but a
-      // high score can never override the risk engine or the gate above.
-      if (quality && quality.total != null) {
-        const minQuality = Number(gate.limits.quality_min_score ?? 55);
-        if (quality.total < minQuality) {
-          qualityOk = false;
-          reasons.push(`Trade quality score ${quality.total} is below the minimum ${minQuality}.`);
-        }
-      }
-      if (enabled && gate.allowed && plan?.ok && qualityOk && !openPositions.length && (mode === 'paper' || liveAllowed)) {
-        decisionStatus = execute ? 'executing' : 'proposed';
-      } else {
-        decisionStatus = 'blocked';
-      }
+      // The momentum guard runs for both modes only when the resolved strategy
+      // version enables it. It blocks inside the shared entry pipeline.
+      guardResult = await evaluateStrategyEntryGuard({ strategy, mode, now, selection: chosen?.selection ?? null });
+      const entryOutcome = evaluateEntryGateOutcome({
+        enabled,
+        mode,
+        liveAllowed,
+        openPositions: openPositions.length,
+        gateAllowed: gate.allowed,
+        gateReasons: gate.reasons,
+        planOk,
+        planReason,
+        qualityTotal: quality?.total ?? null,
+        minQuality: Number(effectiveLimits.quality_min_score ?? gate.limits.quality_min_score ?? 55),
+        guard: guardResult,
+      });
+      reasons.push(...entryOutcome.reasons);
+      qualityOk = entryOutcome.quality_ok;
+      decisionStatus = entryOutcome.allowed ? (execute ? 'executing' : 'proposed') : 'blocked';
     }
 
     // Persist the decision record with quality, market condition and the full
@@ -450,7 +500,26 @@ export async function runCycle({ execute = true, source = 'scheduler', now = new
       gate_allowed: gate.allowed,
       gate_reasons: gate.reasons,
       quality_total: quality?.total ?? null,
-      quality_minimum: gate.limits.quality_min_score ?? null,
+      quality_minimum: effectiveLimits.quality_min_score ?? gate.limits.quality_min_score ?? null,
+      strategy_version_id: strategy.version_id,
+      strategy_version: strategy.version,
+      strategy_scope: strategy.scope,
+      strategy_definition_hash: strategy.definition_hash,
+      strategy_id: strategyId,
+      strategy_name: strategy.strategy_name,
+      ...(strategyId === BASELINE_STRATEGY_ID ? {} : { strategy_conditions: signal.strategy_conditions ?? null }),
+      momentum_guard: guardResult
+        ? {
+            enabled: true,
+            threshold_pct: guardResult.guard_threshold_pct,
+            scope: guardResult.scope,
+            applicable: guardResult.applicable,
+            would_block: guardResult.would_block,
+            data_status: guardResult.data_status,
+            divergence_pct: guardResult.divergence_pct,
+            reason: guardResult.reason,
+          }
+        : { enabled: Boolean(strategy.definition?.entry?.momentum_guard?.enabled), would_block: false },
       market_condition: analysis.marketCondition?.condition ?? null,
       limits: {
         capital: gate.limits.capital,
@@ -478,8 +547,8 @@ export async function runCycle({ execute = true, source = 'scheduler', now = new
     const inserted = await query(
       `INSERT INTO trade_decisions (ts, decision, option_type, instrument_token, symbol, expiry, strike, entry_price, stop_loss,
                                     target, quantity, lots, max_risk, estimated_charges, confidence, status, mode, reasons, invalidations, data_quality,
-                                    quality_score, market_condition, risk_calculation, trailing_mode)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21::jsonb,$22::jsonb,$23::jsonb,$24) RETURNING *`,
+                                    quality_score, market_condition, risk_calculation, trailing_mode, strategy_version_id, strategy_id)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21::jsonb,$22::jsonb,$23::jsonb,$24,$25,$26) RETURNING *`,
       [
         new Date(now).toISOString(), decision,
         chosen?.selection?.option_type ?? null, chosen?.selection?.instrument_token ?? null,
@@ -495,7 +564,9 @@ export async function runCycle({ execute = true, source = 'scheduler', now = new
           feed_state: scanner.feed.state,
         }),
         JSON.stringify(quality ?? null), JSON.stringify(analysis.marketCondition ?? null), JSON.stringify(riskCalc),
-        plan?.ok ? plan.trailing_mode : (gate.limits.trailing_mode ?? null),
+        plan?.ok ? plan.trailing_mode : (effectiveLimits.trailing_mode ?? gate.limits.trailing_mode ?? null),
+        strategy.version_id,
+        strategyId,
       ],
     );
     const decisionRow = inserted.rows[0];
@@ -518,9 +589,23 @@ export async function runCycle({ execute = true, source = 'scheduler', now = new
       await logEvent('warn', 'risk', 'Risk calculation audit row could not be saved.', { error: error.message }, mode);
     }
 
+    // PAPER-only shadow snapshot: freeze the decision-time market data from the
+    // same selection object the entry decision used. Pure and synchronous, so it
+    // cannot delay execution, and it never fetches a new quote or candle.
+    const momentumGuardSnapshot = mode === 'paper' && signal.final_decision !== 'NO_TRADE' && chosen
+      ? buildMomentumGuardSnapshotSafe({
+          now, mode, selection: chosen.selection,
+          decisionId: decisionRow.id, decision: decisionRow.decision, decisionStatus,
+        })
+      : null;
+
     let execution = null;
     if (decisionStatus === 'executing' && execute && chosen) {
       const activeModeNow = await getMode();
+      const strategyNow = await resolveStrategyRuntime(mode).catch(() => null);
+      const strategyChanged = !strategyNow
+        || strategyNow.version_id !== strategy.version_id
+        || strategyNow.definition_hash !== strategy.definition_hash;
       if (activeModeNow !== mode) {
         decisionStatus = 'blocked';
         reasons.push(`Trading mode changed from ${mode.toUpperCase()} to ${activeModeNow.toUpperCase()} before execution.`);
@@ -529,6 +614,18 @@ export async function runCycle({ execute = true, source = 'scheduler', now = new
         decisionRow.status = 'blocked';
         await logEvent('warn', 'agent', 'Decision execution blocked: trading mode changed.', {
           decision_id: decisionRow.id, mode, active_mode: activeModeNow,
+        }, mode);
+      } else if (strategyChanged) {
+        // Never execute an entry with a strategy version different from the one
+        // that produced the decision. The next cycle re-evaluates cleanly.
+        decisionStatus = 'blocked';
+        reasons.push('Strategy version changed during the cycle; entry blocked. It will be evaluated again on the next cycle.');
+        await query(`UPDATE trade_decisions SET status = 'blocked', reasons = $1 WHERE id = $2 AND mode = $3`,
+          [JSON.stringify(reasons), decisionRow.id, mode]);
+        decisionRow.status = 'blocked';
+        await logEvent('warn', 'strategy', 'Decision execution blocked: strategy version changed during cycle.', {
+          decision_id: decisionRow.id, mode, resolved_version_id: strategy.version_id,
+          current_version_id: strategyNow?.version_id ?? null,
         }, mode);
       } else if (mode === 'paper') {
         try {
@@ -540,6 +637,8 @@ export async function runCycle({ execute = true, source = 'scheduler', now = new
             reason: signal.reasons.join(' '),
             mode: 'paper',
             now,
+            strategyVersionId: strategy.version_id,
+            strategyExitConfig: exitConfigForStrategy(strategy),
           });
           decisionStatus = 'executed';
           await query(`UPDATE trade_decisions SET status = 'executed' WHERE id = $1 AND mode = $2`, [decisionRow.id, mode]);
@@ -560,10 +659,21 @@ export async function runCycle({ execute = true, source = 'scheduler', now = new
           quantity: plan.quantity,
           entryPrice: chosen.selection.premium,
           plan,
+          strategyVersionId: strategy.version_id,
+          strategyExitConfig: exitConfigForStrategy(strategy),
         }).catch((error) => ({ ok: false, error: error.message }));
         decisionStatus = execution?.ok ? 'executed' : 'blocked';
         if (!execution?.ok) reasons.push(execution?.error || 'Live order was not verified.');
       }
+    }
+
+    // PAPER-only shadow log. The snapshot was frozen before execution; this
+    // write happens after the order. Errors are caught and cannot block, cancel
+    // or change the entry, risk calculation or LIVE execution.
+    if (momentumGuardSnapshot && decisionRow.mode === 'paper') {
+      await recordMomentumGuardShadow({
+        snapshot: { ...momentumGuardSnapshot, decision_status: decisionStatus },
+      }).catch(() => {});
     }
 
     // Update scanner final decision view with gate/risk results. When a

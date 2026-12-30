@@ -8,10 +8,12 @@ import brokerRoutes from './routes/broker.routes.js';
 import marketRoutes from './routes/market.routes.js';
 import agentRoutes from './routes/agent.routes.js';
 import { riskRouter, paperRouter, liveRouter, journalRouter } from './routes/trading.routes.js';
-import { reportsRouter, backtestRouter, strategiesRouter, learningRouter, intelligenceRouter, chatRouter, transcriptsRouter } from './routes/analytics.routes.js';
+import { reportsRouter, backtestRouter, strategiesRouter, learningRouter, intelligenceRouter, chatRouter, transcriptsRouter, postMarketRouter } from './routes/analytics.routes.js';
 import { publicRouter, dashboardRouter, systemRouter, healthRouter } from './routes/system.routes.js';
+import { strategyRouter } from './routes/strategy.routes.js';
 import { getPendingLocalNotifications, ackLocalNotifications } from './services/notification.service.js';
 import { resolveActiveMode } from './services/modeScope.service.js';
+import { isMaintenanceLocked, getMaintenanceStatus } from './services/maintenance.service.js';
 
 function isLocalControlRequest(req) {
   const token = process.env.KARNA_LOCAL_CONTROL_TOKEN || '';
@@ -72,6 +74,26 @@ export function createApp() {
     res.json({ acknowledged });
   }));
 
+  // During a database restore, block every API write before session lookup.
+  // Reads stay available, except the restore endpoint itself, which owns the lock.
+  app.use('/api', (req, res, next) => {
+    if (['GET', 'HEAD', 'OPTIONS'].includes(req.method)) return next();
+    if (req.originalUrl.split('?')[0] === '/api/system/db-restore') return next();
+    if (!isMaintenanceLocked()) return next();
+    res.setHeader('Retry-After', '5');
+    res.status(503).json({
+      detail: 'Database maintenance is in progress. Writes are blocked until the restore finishes.',
+      maintenance: getMaintenanceStatus(),
+    });
+  });
+
+  // Restore progress stays readable while the database is being replaced.
+  // Session lookup would block on the tables that pg_restore holds locked.
+  app.get('/api/system/db-restore/status', (_req, res, next) => {
+    if (!isMaintenanceLocked()) return next();
+    res.json({ maintenance: getMaintenanceStatus() });
+  });
+
   app.use(attachSession);
 
   app.get('/api/ready', async (_req, res) => {
@@ -98,10 +120,12 @@ export function createApp() {
   app.use('/api/reports', reportsRouter);
   app.use('/api/backtest', backtestRouter);
   app.use('/api/strategies', strategiesRouter);
+  app.use('/api/strategy', strategyRouter);
   app.use('/api/learning', learningRouter);
   app.use('/api/intelligence', intelligenceRouter);
   app.use('/api/chat', chatRouter);
   app.use('/api/transcripts', transcriptsRouter);
+  app.use('/api/post-market', postMarketRouter);
 
   app.use('/api', (_req, res) => {
     res.status(404).json({ detail: 'API route not found.' });
