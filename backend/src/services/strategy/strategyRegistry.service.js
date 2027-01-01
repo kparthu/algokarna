@@ -22,7 +22,7 @@ export const STRATEGY_TYPES = Object.freeze([
     id: PREMIUM_MOMENTUM_ID,
     name: PREMIUM_MOMENTUM_NAME,
     numeric_id: PREMIUM_MOMENTUM_NUMERIC_ID,
-    description: "Buys CE or PE when the selected option's own completed premium candle closes above Supertrend (10,3), VWAP and Bollinger middle (20,2), with MACD (12,26,9) signal above +1. Same bullish premium rules for both sides.",
+    description: "Buys CE or PE when the selected option's own completed premium candle closes above Supertrend (10,3), VWAP and Bollinger middle (20,2), with MACD (12,26,9) line above +1, MACD line above its signal line, and histogram above 0. Same bullish premium rules for both sides.",
     settings: PREMIUM_MOMENTUM_SETTINGS,
   }),
 ]);

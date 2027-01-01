@@ -58,10 +58,13 @@ export function conditionFromPremiumMomentum(evaluation, side) {
   };
 }
 
-export function evaluatePremiumMomentumSides({ ceCandles = [], peCandles = [], now = new Date() } = {}) {
+export function evaluatePremiumMomentumSides({
+  ceCandles = [], peCandles = [], now = new Date(),
+  requireConfirmation = false, macdAllPositive = false,
+} = {}) {
   return {
-    CE: evaluateOptionPremiumMomentum({ side: 'CE', candles: ceCandles, now }),
-    PE: evaluateOptionPremiumMomentum({ side: 'PE', candles: peCandles, now }),
+    CE: evaluateOptionPremiumMomentum({ side: 'CE', candles: ceCandles, now, requireConfirmation, macdAllPositive }),
+    PE: evaluateOptionPremiumMomentum({ side: 'PE', candles: peCandles, now, requireConfirmation, macdAllPositive }),
   };
 }
 
@@ -151,7 +154,9 @@ export function generateSignal({
       confidence = chosenEvaluation?.indicators?.last_close != null
         ? null
         : (analysis?.option_technical_score ?? null);
-      reasons.push(`${chosenSide} option premium passed all four ${OPTION_PREMIUM_MOMENTUM_NAME} conditions on its own premium candles.`);
+      reasons.push(chosenEvaluation?.confirmation?.required
+        ? `${chosenSide} option premium passed all ${OPTION_PREMIUM_MOMENTUM_NAME} conditions (MACD line above +1 and above its signal line, histogram above 0) on its own premium candles, and the next candle confirmed the entry.`
+        : `${chosenSide} option premium passed all ${OPTION_PREMIUM_MOMENTUM_NAME} conditions (MACD line above +1 and above its signal line, histogram above 0) on its own premium candles.`);
     } else {
       confidence = analysis?.option_technical_score ?? null;
       reasons.push(`${chosenSide} option contract passed candle, freshness, liquidity, affordability and technical checks.`);

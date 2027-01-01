@@ -203,7 +203,7 @@ test.before(async () => {
     name: 'Option Premium Momentum shared',
     description: 'Additional strategy: CE and PE premium momentum.',
     strategy_id: STRATEGY_ID,
-    definition: { entry: { quality_min_score: 0 } },
+    definition: { entry: { quality_min_score: 0, macd_all_positive: true } },
     actor: 'tester',
   });
   assert.equal(v.strategy_id, STRATEGY_ID);
@@ -301,12 +301,16 @@ test('new strategy is a shared active version type; PAPER and LIVE resolve the s
     assert.ok(ceIndicators.supertrend_10_3 < 109);
     assert.ok(ceIndicators.vwap < 109);
     assert.ok(ceIndicators.bb_middle_20 < 109);
-    assert.ok(ceIndicators.macd_signal > 1);
+    assert.ok(ceIndicators.macd > 1);
+    assert.ok(ceIndicators.macd > ceIndicators.macd_signal);
+    assert.ok(ceIndicators.macd_histogram > 0);
     assert.deepEqual(paperFp.risk_strategy_conditions.CE.conditions, {
       close_above_supertrend: true,
       close_above_vwap: true,
       close_above_bb_middle: true,
-      macd_signal_above_one: true,
+      macd_above_one: true,
+      macd_above_signal: true,
+      macd_histogram_above_zero: true,
     });
     // PE premium was falling, so PE side is rejected by the strategy conditions.
     assert.equal(paperFp.risk_strategy_conditions.PE.eligible, false);
@@ -363,12 +367,16 @@ test('PE buys on the same bullish premium conditions (not inverted) and ignores 
     assert.ok(peIndicators.last_close > peIndicators.supertrend_10_3);
     assert.ok(peIndicators.last_close > peIndicators.vwap);
     assert.ok(peIndicators.last_close > peIndicators.bb_middle_20);
-    assert.ok(peIndicators.macd_signal > 1);
+    assert.ok(peIndicators.macd > 1);
+    assert.ok(peIndicators.macd > peIndicators.macd_signal);
+    assert.ok(peIndicators.macd_histogram > 0);
     assert.deepEqual(paperFp.risk_strategy_conditions.PE.conditions, {
       close_above_supertrend: true,
       close_above_vwap: true,
       close_above_bb_middle: true,
-      macd_signal_above_one: true,
+      macd_above_one: true,
+      macd_above_signal: true,
+      macd_histogram_above_zero: true,
     });
     assert.equal(paperFp.risk_strategy_conditions.CE.eligible, false);
     assert.equal((await one(`SELECT count(*)::int AS c FROM orders`)).c, 0);
@@ -382,7 +390,7 @@ test('live path rejects a signal when a premium condition fails: no entry, strat
   config.liveTradingEnabled = true;
   try {
     const now = new Date('2026-12-16T05:33:00.000Z');
-    // Both premiums rise gently: close above Supertrend/VWAP/BB middle, but MACD signal stays below +1.
+    // Both premiums rise gently: close above Supertrend/VWAP/BB middle, but MACD line stays below +1.
     await replaceMarket({ niftyStart: 23500, niftyStep: 10, ceStart: 100, ceStep: 0.05, peStart: 100, peStep: 0.05 });
     await injectQuotes(now, 104, 104);
     const paper = await runModeCycle('paper', now);
@@ -402,7 +410,7 @@ test('live path rejects a signal when a premium condition fails: no entry, strat
       for (const side of ['CE', 'PE']) {
         assert.equal(risk.strategy_conditions[side].eligible, false);
         const scanRow = result.scanner.contracts[side].contracts[0];
-        assert.equal(scanRow.premium_momentum_strategy.conditions.macd_signal_above_one, false);
+        assert.equal(scanRow.premium_momentum_strategy.conditions.macd_above_one, false);
       }
     }
     assert.equal((await one(`SELECT count(*)::int AS c FROM orders`)).c, 0);

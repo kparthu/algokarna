@@ -2,12 +2,14 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   evaluateOptionPremiumMomentum,
+  evaluateConfirmationCandle,
   premiumMomentumConditionsFromIndicators,
   STRATEGY_ID,
   STRATEGY_NAME,
   STRATEGY_NUMERIC_ID,
   STRATEGY_SETTINGS,
   STRATEGY_CONDITION_KEYS,
+  CONFIRMATION_CHECK_KEYS,
 } from '../src/services/strategy/optionPremiumMomentum.service.js';
 import { STRATEGIES, getStrategies, getStrategy } from '../src/services/backtest.service.js';
 import { bollingerBands, computeIndicatorSet } from '../src/lib/indicators.js';
@@ -48,6 +50,7 @@ function evaluate(side, rows, opts = {}) {
     side,
     candles: buildCandles(rows, opts),
     now: opts.now ?? NOW,
+    macdAllPositive: true,
   });
 }
 
@@ -64,6 +67,7 @@ test('strategy identity and settings are unique and configurable', () => {
   assert.equal(STRATEGY_SETTINGS.macd_slow, 26);
   assert.equal(STRATEGY_SETTINGS.macd_signal, 9);
   assert.equal(STRATEGY_SETTINGS.macd_signal_min, 1);
+  assert.equal(STRATEGY_SETTINGS.macd_line_min, 1);
   assert.equal(STRATEGY_TYPES.length, 2);
   assert.ok(STRATEGY_TYPES.some((s) => s.id === 'baseline'));
   assert.ok(STRATEGY_TYPES.some((s) => s.id === STRATEGY_ID && s.numeric_id === 4));
@@ -87,13 +91,17 @@ test('CE and PE signals fire when all four premium conditions pass; PE condition
       close_above_supertrend: true,
       close_above_vwap: true,
       close_above_bb_middle: true,
-      macd_signal_above_one: true,
+      macd_above_one: true,
+      macd_above_signal: true,
+      macd_histogram_above_zero: true,
     });
+    assert.ok(result.indicators.macd > 1, 'MACD line must be above +1');
+    assert.ok(result.indicators.macd > result.indicators.macd_signal, 'MACD line must be above its signal line');
+    assert.ok(result.indicators.macd_histogram > 0, 'MACD histogram must be positive');
     assert.equal(result.indicators.last_close, 109);
     assert.ok(result.indicators.last_close > result.indicators.supertrend_10_3);
     assert.ok(result.indicators.last_close > result.indicators.vwap);
     assert.ok(result.indicators.last_close > result.indicators.bb_middle_20);
-    assert.ok(result.indicators.macd_signal > 1);
   }
   // Same rules for both sides: the only difference is the side label.
   assert.deepEqual(ce.conditions, pe.conditions);
@@ -110,7 +118,9 @@ test('CE and PE signals fire when all four premium conditions pass; PE condition
   assert.equal(ceDown.conditions.close_above_supertrend, false);
   assert.equal(ceDown.conditions.close_above_vwap, false);
   assert.equal(ceDown.conditions.close_above_bb_middle, false);
-  assert.equal(ceDown.conditions.macd_signal_above_one, false);
+  assert.equal(ceDown.conditions.macd_above_one, false);
+  assert.equal(ceDown.conditions.macd_above_signal, false);
+  assert.equal(ceDown.conditions.macd_histogram_above_zero, false);
 });
 
 test('signal is rejected when any single condition fails (CE and PE)', () => {
@@ -129,43 +139,84 @@ test('signal is rejected when any single condition fails (CE and PE)', () => {
     114.95, 114.17, 113.66, 114.35, 113.79, 113.18, 114.45, 113.83, 113.72, 114.63, 113.48, 113.36, 113.11,
     113.53, 112.75, 111.76, 113.04,
   ].map((close) => ({ close }));
-  // 4. MACD signal not strictly above +1: gentle rise gives a positive but small MACD signal.
+  // 4. MACD line not strictly above +1: gentle rise gives a small MACD line.
   const macdFail = rising(60, 100, 0.05);
 
   const cases = [
     ['supertrend', supertrendFail, 'close_above_supertrend'],
     ['vwap', vwapFail, 'close_above_vwap'],
     ['bb_middle', bbFail, 'close_above_bb_middle'],
-    ['macd', macdFail, 'macd_signal_above_one'],
+    ['macd', macdFail, 'macd_above_one'],
   ];
   for (const [label, rows, failedKey] of cases) {
     const ce = evaluate('CE', rows);
     const pe = evaluate('PE', rows);
     assert.equal(ce.signal, false, `${label}: CE must be rejected`);
     assert.equal(pe.signal, false, `${label}: PE must be rejected`);
-    assert.deepEqual(ce.failed_conditions, [failedKey], `${label}: only ${failedKey} should fail`);
-    assert.deepEqual(pe.failed_conditions, [failedKey], `${label}: PE must fail the same way, not inverted`);
+    assert.ok(ce.failed_conditions.includes(failedKey), `${label}: ${failedKey} should fail`);
+    assert.deepEqual(pe.failed_conditions, ce.failed_conditions, `${label}: PE must fail the same way, not inverted`);
     assert.equal(ce.data_ok, true, `${label}: data is valid, only the condition fails`);
     assert.ok(ce.reason.includes('failed'));
-    assert.equal(ce.reasons.length, 1);
+    assert.equal(ce.reasons.length, ce.failed_conditions.length);
     for (const key of STRATEGY_CONDITION_KEYS) {
-      assert.equal(ce.conditions[key], key !== failedKey, `${label}: unexpected condition ${key}`);
+      assert.equal(ce.conditions[key], !ce.failed_conditions.includes(key), `${label}: unexpected condition ${key}`);
     }
   }
 });
 
-test('pure condition helper requires all four conditions and MACD signal strictly greater than +1', () => {
+test('pure condition helper requires all price conditions, MACD line above +1 and above signal, and histogram above 0', () => {
   const pass = {
-    last_close: 100, supertrend_10_3: 99, vwap: 98, bb_middle_20: 97, macd_signal: 1.0001,
+    last_close: 100, supertrend_10_3: 99, vwap: 98, bb_middle_20: 97,
+    macd: 2, macd_signal: 1.5, macd_histogram: 0.5,
   };
   assert.equal(premiumMomentumConditionsFromIndicators(pass).signal, true);
-  assert.equal(premiumMomentumConditionsFromIndicators({ ...pass, macd_signal: 1 }).signal, false, 'MACD signal equal to +1 must fail');
+  assert.equal(premiumMomentumConditionsFromIndicators({ ...pass, macd: 1 }).signal, false, 'MACD line equal to +1 must fail');
+  assert.equal(premiumMomentumConditionsFromIndicators({ ...pass, macd: 0 }).signal, false, 'MACD line equal to 0 must fail');
+  assert.equal(premiumMomentumConditionsFromIndicators({ ...pass, macd: -0.5 }).signal, false, 'negative MACD line must fail');
+  assert.equal(premiumMomentumConditionsFromIndicators({ ...pass, macd: 1.5 }).signal, false, 'MACD line equal to its signal line must fail');
+  assert.equal(premiumMomentumConditionsFromIndicators({ ...pass, macd_signal: 2 }).signal, false, 'MACD line below its signal line must fail');
+  assert.equal(premiumMomentumConditionsFromIndicators({ ...pass, macd_histogram: 0 }).signal, false, 'MACD histogram equal to 0 must fail');
+  assert.equal(premiumMomentumConditionsFromIndicators({ ...pass, macd_histogram: -0.1 }).signal, false, 'negative MACD histogram must fail');
   assert.equal(premiumMomentumConditionsFromIndicators({ ...pass, last_close: 99 }).signal, false, 'close equal to Supertrend must fail');
   assert.equal(premiumMomentumConditionsFromIndicators({ ...pass, last_close: 98 }).signal, false, 'close equal to VWAP must fail');
   assert.equal(premiumMomentumConditionsFromIndicators({ ...pass, last_close: 97 }).signal, false, 'close equal to Bollinger middle must fail');
-  for (const key of ['supertrend_10_3', 'vwap', 'bb_middle_20', 'macd_signal', 'last_close']) {
+  for (const key of ['supertrend_10_3', 'vwap', 'bb_middle_20', 'macd', 'macd_signal', 'macd_histogram', 'last_close']) {
     assert.equal(premiumMomentumConditionsFromIndicators({ ...pass, [key]: null }).signal, false, `${key} missing must fail`);
   }
+});
+
+test('old rule without macdAllPositive keeps the four base conditions', () => {
+  const pass = {
+    last_close: 100, supertrend_10_3: 99, vwap: 98, bb_middle_20: 97,
+    macd: -1, macd_signal: 2, macd_histogram: -0.5,
+  };
+  const oldRule = premiumMomentumConditionsFromIndicators(pass, { macdAllPositive: false });
+  assert.equal(oldRule.signal, true, 'old rule ignores MACD line and histogram');
+  assert.deepEqual(Object.keys(oldRule.conditions), [
+    'close_above_supertrend', 'close_above_vwap', 'close_above_bb_middle', 'macd_signal_above_one',
+  ]);
+  const newRule = premiumMomentumConditionsFromIndicators(pass, { macdAllPositive: true });
+  assert.equal(newRule.signal, false, 'new rule rejects MACD line below +1, line below signal, and negative histogram');
+  assert.deepEqual(newRule.failed_conditions, ['macd_above_one', 'macd_above_signal', 'macd_histogram_above_zero']);
+
+  const rows = rising();
+  const legacy = evaluateOptionPremiumMomentum({ side: 'CE', candles: buildCandles(rows), now: NOW });
+  assert.equal(legacy.signal, true);
+  assert.deepEqual(Object.keys(legacy.conditions), [
+    'close_above_supertrend', 'close_above_vwap', 'close_above_bb_middle', 'macd_signal_above_one',
+  ]);
+
+  const signalCandle = { open: 100, high: 102, low: 99, close: 101 };
+  const confirmationCandle = { open: 101, high: 103, low: 100.5, close: 102.5 };
+  const indicators = { supertrend_10_3: 99, vwap: 98, bb_middle_20: 97, macd: -1, macd_signal: 2, macd_histogram: -0.5 };
+  const oldConfirm = evaluateConfirmationCandle({ signalCandle, confirmationCandle, indicators, macdAllPositive: false });
+  assert.equal(oldConfirm.passed, true);
+  assert.equal('macd_above_one' in oldConfirm.checks, false);
+  assert.equal('macd_above_signal' in oldConfirm.checks, false);
+  assert.equal('macd_histogram_above_zero' in oldConfirm.checks, false);
+  const newConfirm = evaluateConfirmationCandle({ signalCandle, confirmationCandle, indicators, macdAllPositive: true });
+  assert.equal(newConfirm.passed, false);
+  assert.deepEqual(newConfirm.failed_checks, ['macd_above_one', 'macd_above_signal', 'macd_histogram_above_zero']);
 });
 
 test('stale, unclosed, incomplete, future and insufficient premium candles are rejected', () => {
@@ -249,7 +300,7 @@ test('existing built-in strategies 1-3 are unchanged; Option Premium Momentum is
   const added = byId.get(4);
   assert.equal(added.key, STRATEGY_ID);
   assert.equal(added.name, STRATEGY_NAME);
-  assert.equal(added.conditions, 4);
+  assert.equal(added.conditions, 6);
   assert.equal(added.version, 'v1');
 
   // Existing evaluate/exitOn rules behave exactly as before.
@@ -272,8 +323,117 @@ test('existing built-in strategies 1-3 are unchanged; Option Premium Momentum is
 
   // New strategy evaluates through the same shared condition helper.
   const s4 = getStrategy(4);
-  assert.equal(s4.evaluate({ last_close: 100, supertrend_10_3: 99, vwap: 98, bb_middle_20: 97, macd_signal: 2 }), true);
-  assert.equal(s4.evaluate({ last_close: 100, supertrend_10_3: 99, vwap: 98, bb_middle_20: 97, macd_signal: 1 }), false);
+  const s4pass = { last_close: 100, supertrend_10_3: 99, vwap: 98, bb_middle_20: 97, macd: 2, macd_signal: 1.5, macd_histogram: 0.5 };
+  assert.equal(s4.evaluate(s4pass), true);
+  assert.equal(s4.evaluate({ ...s4pass, macd_signal: 2 }), false);
+  assert.equal(s4.evaluate({ ...s4pass, macd: 1 }), false);
+  assert.equal(s4.evaluate({ ...s4pass, macd: 0 }), false);
+  assert.equal(s4.evaluate({ ...s4pass, macd_histogram: 0 }), false);
   assert.equal(s4.exitOn({}), false);
   assert.equal(STRATEGIES.every((s) => typeof s.evaluate === 'function' && typeof s.exitOn === 'function'), true);
+});
+
+test('confirmation candle rule requires green, higher high, low above levels, MACD line above +1 and above signal, histogram above 0', () => {
+  const signalCandle = { open: 100, high: 102, low: 99, close: 101 };
+  const confirmationCandle = { open: 101, high: 103, low: 100.5, close: 102.5 };
+  const indicators = { supertrend_10_3: 99, vwap: 98, bb_middle_20: 97, macd: 2, macd_signal: 1.5, macd_histogram: 0.5 };
+  const ok = evaluateConfirmationCandle({ signalCandle, confirmationCandle, indicators });
+  assert.equal(ok.passed, true);
+  assert.deepEqual(ok.failed_checks, []);
+  assert.equal(ok.checks.green_candle, true);
+  assert.equal(ok.checks.higher_high, true);
+  assert.equal(ok.checks.low_above_supertrend, true);
+  assert.equal(ok.checks.low_above_vwap, true);
+  assert.equal(ok.checks.low_above_bb_middle, true);
+  assert.equal(ok.checks.macd_above_one, true);
+  assert.equal(ok.checks.macd_above_signal, true);
+  assert.equal(ok.checks.macd_histogram_above_zero, true);
+
+  const cases = [
+    ['green_candle', { ...confirmationCandle, open: 103, close: 102.5 }],
+    ['higher_high', { ...confirmationCandle, high: 102 }],
+    ['low_above_supertrend', { ...confirmationCandle, low: 99 }],
+    ['low_above_vwap', { ...confirmationCandle, low: 98 }],
+    ['low_above_bb_middle', { ...confirmationCandle, low: 97 }],
+  ];
+  for (const [failedKey, candle] of cases) {
+    const res = evaluateConfirmationCandle({ signalCandle, confirmationCandle: candle, indicators });
+    assert.equal(res.passed, false, `${failedKey} must fail the confirmation`);
+    assert.equal(res.checks[failedKey], false);
+    assert.ok(res.failed_checks.includes(failedKey), `${failedKey} must be listed`);
+  }
+  for (const key of CONFIRMATION_CHECK_KEYS) {
+    assert.equal(typeof ok.checks[key], 'boolean', `${key} check must be reported`);
+  }
+  const macdLine = evaluateConfirmationCandle({ signalCandle, confirmationCandle, indicators: { ...indicators, macd: 1, macd_signal: 0.5 } });
+  assert.equal(macdLine.passed, false, 'MACD line equal to +1 must fail');
+  assert.deepEqual(macdLine.failed_checks, ['macd_above_one']);
+  const macdSignal = evaluateConfirmationCandle({ signalCandle, confirmationCandle, indicators: { ...indicators, macd: 1.5 } });
+  assert.equal(macdSignal.passed, false, 'MACD line equal to its signal line must fail');
+  assert.deepEqual(macdSignal.failed_checks, ['macd_above_signal']);
+  const macdHistogram = evaluateConfirmationCandle({ signalCandle, confirmationCandle, indicators: { ...indicators, macd_histogram: -0.1 } });
+  assert.equal(macdHistogram.passed, false, 'negative MACD histogram must fail');
+  assert.deepEqual(macdHistogram.failed_checks, ['macd_histogram_above_zero']);
+  const missing = evaluateConfirmationCandle({ signalCandle, confirmationCandle, indicators: { ...indicators, vwap: null } });
+  assert.equal(missing.passed, false, 'missing VWAP must fail');
+  assert.ok(missing.failed_checks.includes('low_above_vwap'));
+});
+
+test('confirmed entry needs the signal candle plus a passing next candle', () => {
+  const rows = rising();
+  const build = (overrides = {}) => buildCandles(rows.map((row, i) => ({ ...row, ...(overrides[i] ?? {}) })), { lastTs: LAST });
+  // Rising candles: signal candle passes all four, next candle is green with a
+  // higher high and its low stays above all three price levels.
+  const passed = evaluateOptionPremiumMomentum({ side: 'CE', candles: build(), now: NOW, requireConfirmation: true, macdAllPositive: true });
+  assert.equal(passed.data_ok, true);
+  assert.equal(passed.signal, true);
+  assert.equal(passed.confirmation.required, true);
+  assert.equal(passed.confirmation.passed, true);
+  assert.deepEqual(passed.confirmation.failed_checks, []);
+  assert.equal(passed.reason.includes('confirmed the entry'), true);
+
+  // Without the flag, the original single-candle rule is unchanged.
+  const legacy = evaluateOptionPremiumMomentum({ side: 'CE', candles: build(), now: NOW });
+  assert.equal(legacy.signal, true);
+  assert.equal(legacy.confirmation, undefined);
+
+  // Red confirmation candle blocks the entry.
+  const red = evaluateOptionPremiumMomentum({
+    side: 'CE',
+    candles: build({ [rows.length - 1]: { open: 109, close: 108.5, high: 109.2, low: 108 } }),
+    now: NOW,
+    requireConfirmation: true,
+    macdAllPositive: true,
+  });
+  assert.equal(red.signal, false);
+  assert.equal(red.confirmation.checks.green_candle, false);
+  assert.ok(red.confirmation.failed_checks.includes('green_candle'));
+  assert.equal(red.failed_conditions.length, 0, 'the signal candle conditions still passed');
+
+  // Confirmation low below Bollinger middle blocks the entry.
+  const lowBreak = evaluateOptionPremiumMomentum({
+    side: 'PE',
+    candles: build({ [rows.length - 1]: { low: 99 } }),
+    now: NOW,
+    requireConfirmation: true,
+    macdAllPositive: true,
+  });
+  assert.equal(lowBreak.signal, false);
+  assert.equal(lowBreak.confirmation.checks.low_above_bb_middle, false);
+
+  // When the signal candle fails, the entry is blocked and reports signal reasons.
+  const weakSignal = evaluateOptionPremiumMomentum({
+    side: 'CE',
+    candles: build({
+      [rows.length - 2]: { close: 80 },
+      [rows.length - 1]: { close: 81 },
+    }),
+    now: NOW,
+    requireConfirmation: true,
+    macdAllPositive: true,
+  });
+  assert.equal(weakSignal.signal, false);
+  assert.equal(weakSignal.confirmation.signal_conditions.close_above_bb_middle, false);
+  assert.equal(weakSignal.confirmation.passed, false);
+  assert.match(weakSignal.reason, /signal candle/i);
 });

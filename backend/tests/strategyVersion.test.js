@@ -52,6 +52,8 @@ test('default definition is valid, has a deterministic hash and keeps risk perce
   assert.equal(definition.schema_version, STRATEGY_SCHEMA_VERSION);
   assert.equal(definition.entry.momentum_guard.enabled, false);
   assert.equal(definition.entry.quality_min_score, 55);
+  assert.equal(definition.entry.confirmation_candle, false);
+  assert.equal(definition.entry.macd_all_positive, false);
   assert.equal(definition.exit.stop_loss_pct, 10);
   const hashA = hashStrategyDefinition(definition);
   const hashB = hashStrategyDefinition(JSON.parse(JSON.stringify(definition)));
@@ -79,6 +81,10 @@ test('definition validation rejects unknown fields, partial definitions and inva
   assert.throws(() => validateStrategyDefinition({ ...valid, schema_version: 2 }), /schema_version/i);
   assert.throws(() => validateStrategyDefinition({ ...valid, entry: { ...valid.entry, quality_min_score: 101 } }), /between 0 and 100/i);
   assert.throws(() => validateStrategyDefinition({ ...valid, entry: { ...valid.entry, require_positive_momentum: 'yes' } }), /true or false/i);
+  assert.throws(() => validateStrategyDefinition({ ...valid, entry: { ...valid.entry, macd_all_positive: 'yes' } }), /true or false/i);
+  const legacyEntry = { ...valid.entry };
+  delete legacyEntry.macd_all_positive;
+  assert.equal(validateStrategyDefinition({ ...valid, entry: legacyEntry }).entry.macd_all_positive, false);
   assert.throws(() => validateStrategyDefinition({ ...valid, exit: { ...valid.exit, trailing_mode: 'magic' } }), /one of/i);
   assert.throws(() => validateStrategyDefinition({ ...valid, exit: { ...valid.exit, eod_exit_time: '25:99' } }), /valid time/i);
   assert.throws(() => validateStrategyDefinition({ ...valid, exit: { ...valid.exit, stop_loss_pct: 0 } }), /between 0.5 and 50/i);

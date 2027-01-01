@@ -77,10 +77,10 @@ export const STRATEGIES = [
     id: OPTION_PREMIUM_MOMENTUM_NUMERIC_ID,
     key: OPTION_PREMIUM_MOMENTUM_ID,
     name: OPTION_PREMIUM_MOMENTUM_NAME,
-    description: 'Long CE or PE when the option premium close is above Supertrend (10,3), VWAP and Bollinger middle (20,2), with MACD (12,26,9) signal above +1. Exit on stop, target or trailing stop.',
+    description: 'Long CE or PE when the option premium close is above Supertrend (10,3), VWAP and Bollinger middle (20,2), and MACD (12,26,9) is positive (line above +1 and above its signal line, histogram above 0). Exit on stop, target or trailing stop.',
     timeframe: '5m',
     direction: 'long',
-    conditions: 4,
+    conditions: 6,
     evaluate(indicators) {
       return premiumMomentumConditionsFromIndicators(indicators).signal;
     },

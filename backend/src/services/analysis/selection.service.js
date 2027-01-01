@@ -397,6 +397,13 @@ export async function scanSide({
   // 'option_premium_momentum' adds the premium momentum conditions alongside
   // the same data, liquidity, affordability, risk-fit and anti-spike checks.
   strategyId = BASELINE_STRATEGY_ID,
+  // When true, Option Premium Momentum needs a green confirmation candle after
+  // the signal candle before entry.
+  premiumMomentumConfirmation = false,
+  // When true, Option Premium Momentum also needs the MACD line above +1 and
+  // above its signal line, and the MACD histogram above 0. Older strategy
+  // versions keep the old rule.
+  premiumMomentumMacdAllPositive = false,
   // Optional data source for as-of replay. When omitted, live stored candles
   // and live quotes are used. The replay passes causal slices of stored data.
   dataSource = null,
@@ -453,7 +460,11 @@ export async function scanSide({
     const atrValue = analysis.indicators?.atr14 ?? null;
     // Additional strategy: evaluate the contract's own premium candles only.
     const premiumMomentum = usePremiumMomentum
-      ? evaluateOptionPremiumMomentum({ side, candles, now })
+      ? evaluateOptionPremiumMomentum({
+        side, candles, now,
+        requireConfirmation: Boolean(premiumMomentumConfirmation),
+        macdAllPositive: Boolean(premiumMomentumMacdAllPositive),
+      })
       : null;
     const entrySpike = evaluateEntrySpike({ candles, premium: executablePremium, atr: atrValue, limits: riskLimits ?? {} });
     const riskFit = riskLimits

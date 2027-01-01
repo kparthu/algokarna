@@ -138,6 +138,8 @@ export async function analyseMarket({ now = new Date(), capital = null } = {}) {
     minTechnicalScore: strategy.definition.entry.min_technical_score,
     neutralMinTechnicalScore: strategy.definition.entry.neutral_min_technical_score,
     strategyId,
+    premiumMomentumConfirmation: Boolean(strategy.definition.entry.confirmation_candle),
+    premiumMomentumMacdAllPositive: Boolean(strategy.definition.entry.macd_all_positive),
   };
   const [ceScan, peScan] = await Promise.all([
     scanSide({ side: 'CE', contracts, ...scanArgs }),

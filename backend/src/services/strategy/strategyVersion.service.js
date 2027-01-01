@@ -98,6 +98,8 @@ export function buildDefaultStrategyDefinition({ profile = {}, configObj = confi
       require_positive_momentum: true,
       entry_spike_atr_multiple: numOr(p.entry_spike_atr_multiple, configObj.entrySpikeAtrMultiple),
       entry_spike_pullback_pct: numOr(p.entry_spike_pullback_pct, configObj.entrySpikePullbackPct),
+      confirmation_candle: false,
+      macd_all_positive: false,
       momentum_guard: { enabled: false, threshold_pct: 5, scope: 'all' },
     },
     selection: {
@@ -175,6 +177,8 @@ const ENTRY_SCHEMA = {
   require_positive_momentum: { type: 'boolean' },
   entry_spike_atr_multiple: { min: 0.5, max: 5 },
   entry_spike_pullback_pct: { min: 0, max: 15 },
+  confirmation_candle: { type: 'skip' },
+  macd_all_positive: { type: 'skip' },
   momentum_guard: { type: 'skip' },
 };
 
@@ -237,6 +241,16 @@ export function validateStrategyDefinition(input) {
     threshold_pct: threshold,
     scope: String(input.entry.momentum_guard.scope),
   };
+  const confirmationCandle = input.entry.confirmation_candle === undefined ? false : input.entry.confirmation_candle;
+  if (typeof confirmationCandle !== 'boolean') {
+    throw httpError(422, 'entry.confirmation_candle must be true or false.');
+  }
+  entry.confirmation_candle = confirmationCandle;
+  const macdAllPositive = input.entry.macd_all_positive === undefined ? false : input.entry.macd_all_positive;
+  if (typeof macdAllPositive !== 'boolean') {
+    throw httpError(422, 'entry.macd_all_positive must be true or false.');
+  }
+  entry.macd_all_positive = macdAllPositive;
 
   const selection = validateNumberSection(input.selection, SELECTION_SCHEMA, 'selection');
   if (selection.max_premium > 0 && selection.min_premium > selection.max_premium) {
